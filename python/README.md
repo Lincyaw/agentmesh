@@ -10,6 +10,10 @@ From the repository root:
 python -m pip install ./python
 ```
 
+Install from this checkout, preferably in a fresh virtual environment. The
+[`agentmesh` package on PyPI](https://pypi.org/project/agentmesh/) is unrelated;
+`pip install agentmesh` does not install this SDK.
+
 Use the same data directory as `agentmesh --data-dir`. Omit `data_dir` to
 use `AGENTMESH_DATA_DIR` or AgentMesh's platform default. Use the local
 session **UUID** from `agentmesh session list` (or MCP `whoami`) to subscribe.
