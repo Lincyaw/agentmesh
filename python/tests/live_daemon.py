@@ -5,7 +5,7 @@ import sys
 import unittest
 from pathlib import Path
 
-from agentmesh_local import Client
+from agentmesh import Client
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tests"))
 import test_interop as harness

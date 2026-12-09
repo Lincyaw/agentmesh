@@ -15,7 +15,7 @@ use `AGENTMESH_DATA_DIR` or AgentMesh's platform default. Use the local
 session **UUID** from `agentmesh session list` (or MCP `whoami`) to subscribe.
 
 ```python
-from agentmesh_local import Client
+from agentmesh import Client
 
 mesh = Client()
 mesh.subscribe("<local-session-uuid>", "build.finished")  # only needed once per session

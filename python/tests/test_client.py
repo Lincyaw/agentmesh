@@ -8,7 +8,7 @@ from pathlib import Path
 from unittest.mock import patch
 from uuid import uuid4
 
-from agentmesh_local import Client, DaemonRejected, DaemonUnavailable, OutcomeUnknown
+from agentmesh import Client, DaemonRejected, DaemonUnavailable, OutcomeUnknown
 
 
 class ConnectedSocket:
@@ -52,7 +52,7 @@ class ProtocolTest(unittest.TestCase):
         thread = threading.Thread(target=daemon, daemon=True)
         thread.start()
         try:
-            with patch("agentmesh_local.socket.socket", return_value=transport):
+            with patch("agentmesh.socket.socket", return_value=transport):
                 result = call(Client("/path/to/local/data"))
         finally:
             local.close()
