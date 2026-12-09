@@ -223,6 +223,10 @@ A local producer (such as a build script) can pipe UTF-8 text or supply `--body-
 
 Subscriptions persist in the daemon's database and apply only to future publishes. Unsubscribing does not remove already delivered inbox items. Topics do not support glob matching or cross-machine routing. Only processes with access to this machine's private daemon socket can manage subscriptions or publish; an event never grants user approval or executes a command. Topic names are dot-separated ASCII segments (letters, digits, hyphens, underscores; at most 128 bytes). A session can subscribe to 128 topics, a topic can have 256 subscribers, and bodies are limited to 64 KiB.
 
+For Python producers, install with `python -m pip install ./python` and use
+`Client().publish(topic, body)`. The [Python SDK guide](python/README.md)
+includes subscriptions and authenticated direct messages.
+
 ## Build and validate
 
 Requires Rust 1.94 or newer.

@@ -59,6 +59,8 @@ jobs:
         run: |
           cargo test --release --locked --target '${{ matrix.target }}'
           python3 tests/test_cli.py
+          PYTHONPATH=python python3 -m unittest discover -s python/tests -v
+          PYTHONPATH=python python3 python/tests/live_daemon.py
           python3 tests/test_setup.py
           python3 tests/test_auto_binding.py
           python3 tests/test_invites.py
