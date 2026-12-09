@@ -44,7 +44,9 @@ impl Store {
           CREATE TABLE IF NOT EXISTS inbox(sender TEXT NOT NULL,id TEXT NOT NULL,recipient TEXT NOT NULL,body TEXT NOT NULL,ack INTEGER NOT NULL DEFAULT 0,native TEXT,received INTEGER NOT NULL,PRIMARY KEY(sender,id,recipient));
           CREATE TABLE IF NOT EXISTS outbox(id TEXT NOT NULL,recipient TEXT NOT NULL,body TEXT NOT NULL,status TEXT NOT NULL DEFAULT 'pending',attempts INTEGER NOT NULL DEFAULT 0,next_attempt INTEGER NOT NULL DEFAULT 0,error TEXT,PRIMARY KEY(id,recipient));
           CREATE INDEX IF NOT EXISTS pending_outbox ON outbox(status,next_attempt);
-          CREATE TABLE IF NOT EXISTS groups(name TEXT PRIMARY KEY,members TEXT NOT NULL);")?;
+          CREATE TABLE IF NOT EXISTS groups(name TEXT PRIMARY KEY,members TEXT NOT NULL);
+          CREATE TABLE IF NOT EXISTS event_subscriptions(session TEXT NOT NULL,topic TEXT NOT NULL,PRIMARY KEY(session,topic));
+          CREATE INDEX IF NOT EXISTS subscribers_by_topic ON event_subscriptions(topic,session);")?;
         conn.execute_batch("CREATE TABLE IF NOT EXISTS network_config(id INTEGER PRIMARY KEY CHECK(id=1),key TEXT NOT NULL);
           CREATE TABLE IF NOT EXISTS network_members(id TEXT PRIMARY KEY,ticket TEXT NOT NULL);
           CREATE TABLE IF NOT EXISTS invitations(digest TEXT PRIMARY KEY,expires INTEGER NOT NULL,claimed_by TEXT);")?;
@@ -237,7 +239,10 @@ impl Store {
             "harness must be claude, tclaude, codex, tcodex or generic"
         );
         let id = id.unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
-        uuid::Uuid::parse_str(&id)?;
+        ensure!(
+            uuid::Uuid::parse_str(&id)? != EVENT_SENDER_ID,
+            "reserved local event sender ID"
+        );
         let live = self
             .conn
             .query_row("SELECT seen FROM sessions WHERE id=?", [&id], |r| {
@@ -396,6 +401,108 @@ impl Store {
         }
         Ok(())
     }
+    pub fn event(&mut self, command: LocalEvent) -> Result<Value> {
+        match command {
+            LocalEvent::Subscribe { session, topic } => {
+                self.validate_event_session(&session)?;
+                validate_topic(&topic)?;
+                let existing: bool = self.conn.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM event_subscriptions WHERE session=? AND topic=?)",
+                    params![session, topic],
+                    |r| r.get(0),
+                )?;
+                if !existing {
+                    let topics: i64 = self.conn.query_row(
+                        "SELECT COUNT(*) FROM event_subscriptions WHERE session=?",
+                        [&session],
+                        |r| r.get(0),
+                    )?;
+                    let subscribers: i64 = self.conn.query_row(
+                        "SELECT COUNT(*) FROM event_subscriptions WHERE topic=?",
+                        [&topic],
+                        |r| r.get(0),
+                    )?;
+                    ensure!(topics < 128, "at most 128 topics per session");
+                    ensure!(subscribers < 256, "at most 256 subscribers per topic");
+                    self.conn.execute(
+                        "INSERT INTO event_subscriptions(session,topic) VALUES(?,?)",
+                        params![session, topic],
+                    )?;
+                }
+                Ok(json!({"session":session,"topic":topic,"changed":!existing}))
+            }
+            LocalEvent::Unsubscribe { session, topic } => {
+                self.validate_event_session(&session)?;
+                validate_topic(&topic)?;
+                let changed = self.conn.execute(
+                    "DELETE FROM event_subscriptions WHERE session=? AND topic=?",
+                    params![session, topic],
+                )? > 0;
+                Ok(json!({"session":session,"topic":topic,"changed":changed}))
+            }
+            LocalEvent::List { session } => {
+                self.validate_event_session(&session)?;
+                let topics = self
+                    .conn
+                    .prepare(
+                        "SELECT topic FROM event_subscriptions WHERE session=? ORDER BY topic",
+                    )?
+                    .query_map([&session], |r| r.get::<_, String>(0))?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                Ok(json!({"session":session,"topics":topics}))
+            }
+            LocalEvent::Publish { topic, body } => {
+                validate_topic(&topic)?;
+                validate_text(&body, "event body", MAX_MESSAGE_BODY)?;
+                let id = uuid::Uuid::new_v4().to_string();
+                let sent_at = now();
+                let from = format!("{}/{}", self.node, EVENT_SENDER_ID);
+                let conversation = format!("event:{topic}");
+                let tx = self.conn.transaction()?;
+                let sessions = tx
+                    .prepare(
+                        "SELECT session FROM event_subscriptions WHERE topic=? ORDER BY session",
+                    )?
+                    .query_map([&topic], |r| r.get::<_, String>(0))?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                let mut recipients = Vec::with_capacity(sessions.len());
+                for session in sessions {
+                    let to = format!("{}/{}", self.node, session);
+                    let msg = Message {
+                        id: id.clone(),
+                        from: from.clone(),
+                        to: to.clone(),
+                        body: body.clone(),
+                        conversation: conversation.clone(),
+                        reply_to: None,
+                        sent_at,
+                    };
+                    // A local inbox commit is durable and is picked up by the same
+                    // acknowledgement and native reminder paths as other mail.
+                    tx.execute(
+                        "INSERT INTO inbox(sender,id,recipient,body,received) VALUES(?,?,?,?,?)",
+                        params![
+                            self.node,
+                            id,
+                            session,
+                            serde_json::to_string(&msg)?,
+                            sent_at
+                        ],
+                    )?;
+                    recipients.push(to);
+                }
+                tx.commit()?;
+                Ok(json!({"id":id,"topic":topic,"recipients":recipients}))
+            }
+        }
+    }
+    fn validate_event_session(&self, session: &str) -> Result<()> {
+        ensure!(
+            uuid::Uuid::parse_str(session)? != EVENT_SENDER_ID,
+            "reserved local event sender ID"
+        );
+        self.validate_recipient(&format!("{}/{}", self.node, session))
+    }
     pub fn enqueue(&mut self, input: Outgoing) -> Result<Value> {
         let Outgoing {
             from,
@@ -407,7 +514,7 @@ impl Store {
             reply_to,
         } = input;
         self.authorize(&from, &execution)?;
-        validate_text(&body, "message body", 64 * 1024)?;
+        validate_text(&body, "message body", MAX_MESSAGE_BODY)?;
         if let Some(ref value) = conversation {
             validate_text(value, "conversation", 256)?;
         }
@@ -464,14 +571,18 @@ impl Store {
     }
     pub fn receive(&mut self, peer: &str, msg: Message) -> Result<()> {
         uuid::Uuid::parse_str(&msg.id)?;
-        let (source, _) = split_address(&msg.from)?;
+        let (source, source_session) = split_address(&msg.from)?;
+        ensure!(
+            uuid::Uuid::parse_str(source_session)? != EVENT_SENDER_ID,
+            "local event sender cannot be used for transported messages"
+        );
         ensure!(
             source == peer,
             "sender identity does not match authenticated peer"
         );
         let (target, id) = split_address(&msg.to)?;
         ensure!(target == self.node, "message addressed to another machine");
-        validate_text(&msg.body, "message body", 64 * 1024)?;
+        validate_text(&msg.body, "message body", MAX_MESSAGE_BODY)?;
         validate_text(&msg.conversation, "conversation", 256)?;
         if let Some(ref reply) = msg.reply_to {
             uuid::Uuid::parse_str(reply)?;
@@ -600,6 +711,20 @@ impl Store {
     }
 }
 
+fn validate_topic(topic: &str) -> Result<()> {
+    ensure!(
+        topic.len() <= 128
+            && topic.split('.').all(|segment| {
+                !segment.is_empty()
+                    && segment
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+            }),
+        "topic must use dot-separated segments of letters, digits, underscores or hyphens (max 128 bytes)"
+    );
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -610,6 +735,114 @@ mod tests {
             iroh::SecretKey::generate().public().to_string(),
         )
         .unwrap()
+    }
+
+    #[test]
+    fn local_event_subscriptions_and_inbox_survive_restart() -> Result<()> {
+        let root = std::env::temp_dir().join(format!("agentmesh-events-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&root)?;
+        let cleanup = (|| -> Result<()> {
+            let node = iroh::SecretKey::generate().public().to_string();
+            let path = root.join("mailbox.sqlite");
+            let mut db = Store::open(&path, node.clone())?;
+            let a = db.register(None, "a".into(), "generic".into())?;
+            let b = db.register(None, "b".into(), "codex".into())?;
+            let c = db.register(None, "c".into(), "generic".into())?;
+            let (a_id, b_id) = (a.session.id.clone(), b.session.id.clone());
+            let topic = String::from("build.finished");
+            let subscribe = |session: &str| LocalEvent::Subscribe {
+                session: session.into(),
+                topic: topic.clone(),
+            };
+            assert_eq!(db.event(subscribe(&a_id))?["changed"], true);
+            assert_eq!(db.event(subscribe(&a_id))?["changed"], false);
+            db.event(subscribe(&b_id))?;
+            db.retire(&a_id, &a.execution)?;
+            db.attach(
+                &b_id,
+                WakeTarget::Codex {
+                    binary: "/test/codex".into(),
+                    thread: b_id.clone(),
+                    home: None,
+                },
+            )?;
+            let publish = || LocalEvent::Publish {
+                topic: topic.clone(),
+                body: "build succeeded".into(),
+            };
+            let receipt = db.event(publish())?;
+            let event_id = receipt["id"].as_str().context("publish omitted ID")?;
+            assert_eq!(receipt["recipients"].as_array().unwrap().len(), 2);
+            assert_eq!(db.inbox(&c.session.id, &c.execution, 20)?, json!([]));
+            let wakes = db.claim_wake()?;
+            assert_eq!(wakes.len(), 1);
+            assert_eq!(wakes[0].0, b_id);
+            assert_eq!(wakes[0].2, vec![event_id.to_owned()]);
+            assert_eq!(db.ack(&b_id, &b.execution, vec![event_id.into()])?, 1);
+            assert_eq!(db.inbox(&b_id, &b.execution, 20)?, json!([]));
+            assert_eq!(
+                db.event(LocalEvent::Unsubscribe {
+                    session: a_id.clone(),
+                    topic: topic.clone()
+                })?["changed"],
+                true
+            );
+            assert_eq!(
+                db.event(publish())?["recipients"],
+                json!([b.session.address])
+            );
+            drop(db);
+            let mut db = Store::open(&path, node)?;
+            assert_eq!(
+                db.event(LocalEvent::List { session: b_id })?["topics"],
+                json!([topic])
+            );
+            let a = db.register(Some(a_id.clone()), "a resumed".into(), "generic".into())?;
+            let inbox = db.inbox(&a_id, &a.execution, 20)?;
+            assert_eq!(inbox.as_array().unwrap().len(), 1);
+            assert_eq!(inbox[0]["message"]["id"], event_id);
+            assert_eq!(inbox[0]["message"]["body"], "build succeeded");
+            assert_eq!(inbox[0]["message"]["conversation"], "event:build.finished");
+            Ok(())
+        })();
+        let removed = std::fs::remove_dir_all(&root);
+        cleanup?;
+        removed?;
+        Ok(())
+    }
+
+    #[test]
+    fn local_event_sender_cannot_be_registered_or_transported() {
+        let mut db = database();
+        assert!(
+            db.register(
+                Some(EVENT_SENDER_ID.to_string()),
+                "reserved".into(),
+                "generic".into()
+            )
+            .is_err()
+        );
+        let recipient = db
+            .register(None, "subscriber".into(), "generic".into())
+            .unwrap();
+        let peer = iroh::SecretKey::generate().public().to_string();
+        let message = Message {
+            id: uuid::Uuid::new_v4().to_string(),
+            from: format!("{peer}/{EVENT_SENDER_ID}"),
+            to: recipient.session.address,
+            body: "not a local event".into(),
+            conversation: "event:build.finished".into(),
+            reply_to: None,
+            sent_at: now(),
+        };
+        assert!(db.receive(&peer, message).is_err());
+        assert!(
+            db.inbox(&recipient.session.id, &recipient.execution, 10)
+                .unwrap()
+                .as_array()
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[test]

@@ -71,6 +71,18 @@ pub enum WorkspaceOperation {
 pub const ALPN: &[u8] = b"agentmesh/messages/1";
 pub const MAX_FRAME: usize = 2 * 1024 * 1024;
 pub const LEASE_MS: i64 = 45_000;
+pub const MAX_MESSAGE_BODY: usize = 64 * 1024;
+// Reserved session ID of the machine-local publisher, not a reply target.
+pub const EVENT_SENDER_ID: uuid::Uuid = uuid::Uuid::nil();
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
+pub enum LocalEvent {
+    Subscribe { session: String, topic: String },
+    Unsubscribe { session: String, topic: String },
+    List { session: String },
+    Publish { topic: String, body: String },
+}
 
 pub fn now() -> i64 {
     std::time::SystemTime::now()
@@ -230,6 +242,9 @@ pub enum Request {
     Attach {
         id: String,
         target: WakeTarget,
+    },
+    Event {
+        command: LocalEvent,
     },
     Send(Outgoing),
     Inbox {

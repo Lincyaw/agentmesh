@@ -208,6 +208,21 @@ One stable session cannot have two active executions.
 
 </details>
 
+## Local event subscriptions
+
+Use `agentmesh session list` to find the local session UUID, then subscribe that mailbox to an exact, case-sensitive topic. Use the same data directory as the MCP bridge and daemon.
+
+```sh
+agentmesh event subscribe --session "$SESSION_ID" build.finished
+agentmesh event list --session "$SESSION_ID"
+printf 'Build 42 passed\n' | agentmesh event publish build.finished
+agentmesh event unsubscribe --session "$SESSION_ID" build.finished
+```
+
+A local producer (such as a build script) can pipe UTF-8 text or supply `--body-file`. The publisher reports the event ID and the local recipient addresses whose inboxes were updated, not whether a model processed the event. The agent reads and acknowledges it through its existing MCP inbox: `conversation` is `event:<topic>`, the payload is `body`, and the machine-local sender is not a reply target. A supported, attached live session gets the usual native inbox reminder, subject to harness policy. An offline session keeps the event until it reconnects with the same mailbox UUID; publishing does not start a stopped harness.
+
+Subscriptions persist in the daemon's database and apply only to future publishes. Unsubscribing does not remove already delivered inbox items. Topics do not support glob matching or cross-machine routing. Only processes with access to this machine's private daemon socket can manage subscriptions or publish; an event never grants user approval or executes a command. Topic names are dot-separated ASCII segments (letters, digits, hyphens, underscores; at most 128 bytes). A session can subscribe to 128 topics, a topic can have 256 subscribers, and bodies are limited to 64 KiB.
+
 ## Build and validate
 
 Requires Rust 1.94 or newer.

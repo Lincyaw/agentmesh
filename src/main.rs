@@ -74,6 +74,9 @@ enum Command {
     Mcp(Mcp),
     #[command(subcommand)]
     Message(MessageCommand),
+    /// Subscribe local sessions to events, or publish an event from this machine.
+    #[command(subcommand)]
+    Event(EventCommand),
     #[command(subcommand)]
     Group(GroupCommand),
     /// Print a harness MCP configuration without modifying existing settings.
@@ -335,6 +338,32 @@ enum MessageCommand {
     Deliveries,
 }
 #[derive(Subcommand)]
+enum EventCommand {
+    /// Subscribe a local session UUID to an exact topic.
+    Subscribe {
+        #[arg(long)]
+        session: String,
+        topic: String,
+    },
+    /// Stop future delivery to this session for a topic.
+    Unsubscribe {
+        #[arg(long)]
+        session: String,
+        topic: String,
+    },
+    /// List the topics subscribed to by this local session.
+    List {
+        #[arg(long)]
+        session: String,
+    },
+    /// Publish text to subscribers. Reads stdin if --body-file is omitted.
+    Publish {
+        topic: String,
+        #[arg(long)]
+        body_file: Option<PathBuf>,
+    },
+}
+#[derive(Subcommand)]
 enum GroupCommand {
     Set {
         #[arg(long)]
@@ -367,8 +396,10 @@ async fn execute(cli: Cli) -> Result<()> {
             .join("agentmesh")
     });
     let dir = std::path::absolute(dir)?;
-    if matches!(&cli.command, Command::Workspace(_) | Command::Remote(_))
-        && dir.join("daemon.json").exists()
+    if matches!(
+        &cli.command,
+        Command::Workspace(_) | Command::Remote(_) | Command::Event(_)
+    ) && dir.join("daemon.json").exists()
     {
         setup::ensure_daemon(&dir).await?;
     }
@@ -646,6 +677,22 @@ async fn execute(cli: Cli) -> Result<()> {
             members: member,
         },
         Command::Group(GroupCommand::List { after }) => Request::Groups { after },
+        Command::Event(command) => Request::Event {
+            command: match command {
+                EventCommand::Subscribe { session, topic } => {
+                    LocalEvent::Subscribe { session, topic }
+                }
+                EventCommand::Unsubscribe { session, topic } => {
+                    LocalEvent::Unsubscribe { session, topic }
+                }
+                EventCommand::List { session } => LocalEvent::List { session },
+                EventCommand::Publish { topic, body_file } => {
+                    let mut body = String::new();
+                    read_event_body(&mut body, body_file)?;
+                    LocalEvent::Publish { topic, body }
+                }
+            },
+        },
         Command::Message(MessageCommand::Deliveries) => Request::Deliveries,
         Command::Message(MessageCommand::Send {
             credential_file,
@@ -691,6 +738,23 @@ async fn execute(cli: Cli) -> Result<()> {
     };
     let value: Value = local::call(&dir, request).await?;
     println!("{}", serde_json::to_string_pretty(&value)?);
+    Ok(())
+}
+
+fn read_event_body(body: &mut String, path: Option<PathBuf>) -> Result<()> {
+    use std::io::{IsTerminal, Read};
+    let max = (MAX_MESSAGE_BODY + 1) as u64;
+    if let Some(path) = path {
+        std::fs::File::open(path)?.take(max).read_to_string(body)?;
+    } else {
+        let input = std::io::stdin();
+        ensure!(
+            !input.is_terminal(),
+            "pipe the event body or use --body-file"
+        );
+        input.lock().take(max).read_to_string(body)?;
+    }
+    ensure!(body.len() <= MAX_MESSAGE_BODY, "event body exceeds 64 KiB");
     Ok(())
 }
 

@@ -625,6 +625,7 @@ impl State {
                     })
                     .await
             }
+            Request::Event { command } => self.db.run(move |db| db.event(command)).await,
             Request::Send(input) => {
                 let result = self.db.run(move |db| db.enqueue(input)).await;
                 self.changed.notify_one();
