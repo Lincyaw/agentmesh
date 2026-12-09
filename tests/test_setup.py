@@ -1,10 +1,12 @@
 import concurrent.futures
+import fcntl
 import json
 from pathlib import Path
 import subprocess
 import socket
 import threading
 import tempfile
+import time
 import unittest
 
 from test_interop import BINARY, McpClient, rpc, wait_for
@@ -60,6 +62,59 @@ class SharedSetup(unittest.TestCase):
                 finally:
                     stopping.set()
                     thread.join(timeout=2)
+
+    def test_upgrade_waits_for_old_daemon_lock_after_shutdown(self):
+        with tempfile.TemporaryDirectory(prefix='am-upgrade-', dir='/tmp') as root:
+            root = Path(root)
+            directory, config = root / 'node', root / 'home'
+            prepared = self.invoke(directory, config, '--config-only')
+            self.assertEqual(prepared.returncode, 0, prepared.stderr)
+            (directory / 'daemon.json').write_text(json.dumps({
+                'name': 'upgrade-test', 'bind_addr': '127.0.0.1:0', 'no_relay': True,
+            }))
+            socket_path = directory / 'daemon.sock'
+            with (directory / 'daemon.lock').open('w') as lock, socket.socket(socket.AF_UNIX) as server:
+                fcntl.flock(lock, fcntl.LOCK_EX)
+                server.bind(str(socket_path))
+                server.listen(8)
+                server.settimeout(0.1)
+                stopping = threading.Event()
+
+                def serve_old_version():
+                    while not stopping.is_set():
+                        try:
+                            client, _ = server.accept()
+                        except socket.timeout:
+                            continue
+                        with client:
+                            request = json.loads(client.makefile('rb').readline())
+                            shutdown = request['op'] == 'shutdown'
+                            result = {'stopping': True} if shutdown else {'version': '0.5.0'}
+                            client.sendall(json.dumps({'ok': True, 'result': result}).encode() + b'\n')
+                        if shutdown:
+                            server.close()
+                            time.sleep(0.5)
+                            fcntl.flock(lock, fcntl.LOCK_UN)
+                            return
+
+                thread = threading.Thread(target=serve_old_version, daemon=True)
+                thread.start()
+                try:
+                    result = subprocess.run(
+                        [str(BINARY), '--data-dir', str(directory), 'event', 'publish', 'build.done'],
+                        input='done', capture_output=True, text=True, timeout=10,
+                    )
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual(json.loads(result.stdout)['recipients'], [])
+                finally:
+                    stopping.set()
+                    thread.join(timeout=2)
+                    if server.fileno() == -1 and socket_path.exists():
+                        try:
+                            rpc(directory, op='shutdown')
+                            wait_for(lambda: not socket_path.exists())
+                        except ConnectionRefusedError:
+                            pass
 
     def test_lazy_daemon_child_is_reaped_while_session_parent_is_alive(self):
         with tempfile.TemporaryDirectory(prefix='am-setup-',dir='/tmp') as root:
