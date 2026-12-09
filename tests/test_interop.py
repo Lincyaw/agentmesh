@@ -290,6 +290,55 @@ class Interoperability(unittest.TestCase):
         self.assertEqual(len(directory['unreachable']), 24)
         self.assertEqual(directory['sessions'][0]['id'], client.session['id'])
 
+    def event_cli(self, node, *options, body=None, check=True):
+        result = subprocess.run(
+            [str(BINARY), '--data-dir', str(node['dir']), 'event', *map(str, options)],
+            input=body, text=True, capture_output=True, timeout=10, check=check,
+        )
+        return json.loads(result.stdout) if check else result
+
+    def test_event_cli_fanout_offline_and_unsubscribe(self):
+        node = self.start('A')
+        first = self.client(node, 'first', session=str(uuid.uuid4()))
+        second = self.client(node, 'second')
+        other = self.client(node, 'other')
+        topic = 'build.finished'
+        ids = [first.session['id'], second.session['id']]
+        self.assertTrue(self.event_cli(node, 'subscribe', '--session', ids[0], topic)['changed'])
+        self.assertFalse(self.event_cli(node, 'subscribe', '--session', ids[0], topic)['changed'])
+        self.event_cli(node, 'subscribe', '--session', ids[1], topic)
+        self.event_cli(node, 'subscribe', '--session', other.session['id'], 'build.failed')
+        self.assertNotEqual(self.event_cli(node, 'subscribe', '--session', str(uuid.uuid4()), topic, check=False).returncode, 0)
+        self.assertNotEqual(self.event_cli(node, 'subscribe', '--session', ids[0], 'build.*', check=False).returncode, 0)
+        self.assertNotEqual(self.event_cli(node, 'publish', topic, body='x' * 65537, check=False).returncode, 0)
+        self.assertEqual(self.event_cli(node, 'publish', 'build', body='no subscribers')['recipients'], [])
+
+        first.close()
+        self.clients.remove(first)
+        sent = self.event_cli(node, 'publish', topic, body='build 42 passed\n')
+        self.assertCountEqual(sent['recipients'], [first.session['address'], second.session['address']])
+        self.assertEqual(other.inbox(), [])
+        inbox = second.inbox()[0]['message']
+        self.assertEqual((inbox['id'], inbox['conversation'], inbox['body']), (sent['id'], 'event:build.finished', 'build 42 passed\n'))
+        self.assertEqual(second.tool('acknowledge_messages', messages=[sent['id']])['acknowledged'], 1)
+        self.assertEqual(second.inbox(), [])
+        self.assertTrue(self.event_cli(node, 'unsubscribe', '--session', ids[0], topic)['changed'])
+        self.assertFalse(self.event_cli(node, 'unsubscribe', '--session', ids[0], topic)['changed'])
+        message_file = self.root / 'event.txt'
+        message_file.write_text('next build')
+        followup = self.event_cli(node, 'publish', topic, '--body-file', message_file)
+        self.assertEqual(followup['recipients'], [second.session['address']])
+        self.assertEqual(second.inbox()[0]['message']['body'], 'next build')
+
+        for client in (second, other):
+            client.close()
+            self.clients.remove(client)
+        self.stop(node)
+        self.start('A')
+        self.assertEqual(self.event_cli(node, 'list', '--session', ids[1])['topics'], [topic])
+        resumed = self.client(node, 'resumed', session=ids[0])
+        self.assertEqual([item['message']['id'] for item in resumed.inbox()], [sent['id']])
+
     def test_native_wake_adapters_contract(self):
         # REQ-006: local protocol fixtures verify adapter payloads, not model execution.
         node = self.start('A')
@@ -333,6 +382,15 @@ class Interoperability(unittest.TestCase):
         self.assertEqual(args[:4], ['queue', '--thread', thread, '--message'])
         self.assertIn(queued['id'], args[4])
         self.assertNotIn('codex payload', args[4])
+        output.unlink()
+        self.event_cli(node, 'subscribe', '--session', codex.session['id'], 'run.done')
+        event = self.event_cli(node, 'publish', 'run.done', body='event payload in inbox')
+        event_args = wait_for(lambda: output.read_text().splitlines() if output.exists() else None)
+        self.assertEqual(event_args[:4], ['queue', '--thread', thread, '--message'])
+        self.assertIn(event['id'], event_args[4])
+        self.assertNotIn('event payload in inbox', event_args[4])
+        self.assertIn(event['id'], [item['message']['id'] for item in codex.inbox()])
+
 
 
 if __name__ == '__main__':

@@ -445,6 +445,24 @@ fn mailbox_tools() -> [&'static str; 7] {
     ]
 }
 
+async fn wait_for_daemon_exit(dir: &Path) -> Result<()> {
+    let lock = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(dir.join("daemon.lock"))
+        .context("open daemon lock")?;
+    for _ in 0..100 {
+        match fs2::FileExt::try_lock_exclusive(&lock) {
+            Ok(()) => return Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            Err(error) => return Err(error).context("could not check daemon lock"),
+        }
+    }
+    anyhow::bail!("previous daemon has not stopped; retry setup");
+}
+
 pub async fn ensure_daemon(dir: &Path) -> Result<()> {
     if local::call(dir, Request::Status)
         .await
@@ -551,6 +569,15 @@ pub async fn ensure_daemon(dir: &Path) -> Result<()> {
             != 0,
         "installed daemon binary is not executable"
     );
+    let installed = Command::new(&binary)
+        .arg("--version")
+        .output()
+        .context("could not check installed daemon version")?;
+    let expected = concat!("agentmesh ", env!("CARGO_PKG_VERSION"));
+    ensure!(
+        installed.status.success() && installed.stdout.trim_ascii() == expected.as_bytes(),
+        "installed daemon version differs from this CLI; run agentmesh setup to upgrade"
+    );
     let log = OpenOptions::new()
         .create(true)
         .append(true)
@@ -594,25 +621,22 @@ pub async fn ensure_daemon(dir: &Path) -> Result<()> {
         local::call(dir, Request::Shutdown)
             .await
             .context("could not stop previous daemon version")?;
-        for _ in 0..100 {
-            if local::call(dir, Request::Status).await.is_err() {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-        ensure!(
-            local::call(dir, Request::Status).await.is_err(),
-            "previous daemon has not stopped; retry setup"
-        );
+        wait_for_daemon_exit(dir).await?;
     }
     let mut child = ReapedChild(Some(
         command.spawn().context("failed to start local daemon")?,
     ));
     for _ in 0..100 {
-        if local::call(dir, Request::Status).await.is_ok() {
+        if let Ok(status) = local::call(dir, Request::Status).await {
+            ensure!(
+                status["version"] == env!("CARGO_PKG_VERSION"),
+                "running daemon version differs from this CLI"
+            );
             return Ok(());
         }
-        let _status = child.0.as_mut().unwrap().try_wait()?;
+        if let Some(status) = child.0.as_mut().unwrap().try_wait()? {
+            anyhow::bail!("daemon exited during startup ({status}); inspect daemon.log");
+        }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     if child.0.as_mut().unwrap().try_wait()?.is_none() {

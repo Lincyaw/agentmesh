@@ -21,6 +21,7 @@ class CliContract(unittest.TestCase):
                 self.assertNotIn(secret,result.stdout+result.stderr)
     def test_all_help_paths_complete_without_starting_a_daemon(self):
         commands = [[], ['invite'], ['invite', 'create'], ['join'], ['setup'], ['daemon'], ['daemon', 'run'], ['daemon', 'stop'], ['peer'], ['peer', 'ticket'], ['peer', 'add'], ['peer', 'list'], ['session'], ['session', 'list'], ['session', 'attach'], ['mcp'], ['mcp', 'serve'], ['message'], ['message', 'send'], ['message', 'inbox'], ['message', 'ack'], ['message', 'deliveries'], ['group'], ['group', 'set'], ['group', 'list'], ['config'], ['status'], ['relay'], ['relay', 'check']]
+        commands += [['event']] + [['event', action] for action in ['subscribe', 'unsubscribe', 'list', 'publish']]
         commands += [['workspace'], ['remote']]
         commands += [['workspace', action] for action in ['add', 'list', 'grant', 'revoke', 'remove', 'prune']]
         commands += [['remote', action] for action in ['list', 'files', 'read', 'write', 'search', 'execute', 'job', 'jobs', 'cancel']]

@@ -71,6 +71,16 @@ pub enum WorkspaceOperation {
 pub const ALPN: &[u8] = b"agentmesh/messages/1";
 pub const MAX_FRAME: usize = 2 * 1024 * 1024;
 pub const LEASE_MS: i64 = 45_000;
+pub const MAX_MESSAGE_BODY: usize = 64 * 1024;
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
+pub enum LocalEvent {
+    Subscribe { session: String, topic: String },
+    Unsubscribe { session: String, topic: String },
+    List { session: String },
+    Publish { topic: String, body: String },
+}
 
 pub fn now() -> i64 {
     std::time::SystemTime::now()
@@ -231,6 +241,9 @@ pub enum Request {
         id: String,
         target: WakeTarget,
     },
+    Event {
+        command: LocalEvent,
+    },
     Send(Outgoing),
     Inbox {
         id: String,
@@ -269,6 +282,8 @@ pub struct Response {
     pub result: Option<Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error_code: Option<String>,
 }
 
 impl Response {
@@ -278,20 +293,33 @@ impl Response {
                 ok: true,
                 result: Some(result),
                 error: None,
+                error_code: None,
             },
             Err(error) => Self {
                 ok: false,
                 result: None,
                 error: Some(format!("{error:#}")),
+                error_code: None,
             },
         }
     }
+
+    pub fn timed_out() -> Self {
+        Self {
+            ok: false,
+            result: None,
+            error: Some("request timed out".into()),
+            error_code: Some("outcome_unknown".into()),
+        }
+    }
+
     pub fn into_result(self) -> anyhow::Result<Value> {
         if !self.ok {
-            anyhow::bail!(
-                "{}",
-                self.error.unwrap_or_else(|| "invalid response".into())
-            );
+            let error = self.error.unwrap_or_else(|| "invalid response".into());
+            if self.error_code.as_deref() == Some("outcome_unknown") {
+                anyhow::bail!("{error}: outcome unknown, check before retrying");
+            }
+            anyhow::bail!("{error}");
         }
         self.result
             .ok_or_else(|| anyhow::anyhow!("response has no result"))
