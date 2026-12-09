@@ -46,6 +46,17 @@ class SharedSetup(unittest.TestCase):
                     self.assertTrue(requests)
                     self.assertEqual(set(requests), {'status'})
                     self.assertEqual(rpc(directory, op='status')['version'], '0.0.0')
+
+                    (directory / 'daemon.json').write_text(json.dumps({'name': 'old-daemon'}))
+                    installed = directory / 'bin/agentmesh'
+                    installed.write_text("#!/bin/sh\nprintf '%s\\n' 'agentmesh 0.5.0'\n")
+                    result = subprocess.run(
+                        [str(BINARY), '--data-dir', str(directory), 'event', 'publish', 'build.done'],
+                        input='done', capture_output=True, text=True, timeout=10,
+                    )
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn('run agentmesh setup to upgrade', result.stderr)
+                    self.assertEqual(set(requests), {'status'})
                 finally:
                     stopping.set()
                     thread.join(timeout=2)

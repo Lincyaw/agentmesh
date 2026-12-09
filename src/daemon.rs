@@ -222,9 +222,14 @@ pub async fn run(options: Options) -> Result<()> {
                         let bytes=local::read_frame(&mut socket).await?;
                         let request=serde_json::from_slice::<Request>(&bytes)?;
                         state.handle(request).await
-                    }).await.unwrap_or_else(|_|Err(anyhow::anyhow!("request timed out")));
-                    let stopping=result.as_ref().is_ok_and(|value|value.get("stopping")==Some(&json!(true)));
-                    if let Ok(mut bytes)=serde_json::to_vec(&Response::from_result(result)) {
+                    }).await;
+                    // A blocking database operation may finish after this timeout.
+                    let response=match result {
+                        Ok(result)=>Response::from_result(result),
+                        Err(_)=>Response::timed_out(),
+                    };
+                    let stopping=response.result.as_ref().is_some_and(|value|value.get("stopping")==Some(&json!(true)));
+                    if let Ok(mut bytes)=serde_json::to_vec(&response) {
                         bytes.push(b'\n');
                         if let Err(e)=socket.write_all(&bytes).await {eprintln!("local response failed: {e}");}
                     }

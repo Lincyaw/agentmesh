@@ -118,6 +118,8 @@ class ProtocolTest(unittest.TestCase):
     def test_rejected_distinct_from_uncertain_and_not_retried(self):
         responses = [
             (b'{"ok":false,"error":"unknown local recipient"}\n', DaemonRejected),
+            (b'{"ok":false,"error":"request timed out","error_code":"outcome_unknown"}\n', OutcomeUnknown),
+            (b'{"ok":false,"error":"request timed out"}\n', OutcomeUnknown),
             (b"", OutcomeUnknown),
             (b'{"ok":true', OutcomeUnknown),
             (b'traceback\n', OutcomeUnknown),

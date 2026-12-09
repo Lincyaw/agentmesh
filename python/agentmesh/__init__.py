@@ -173,7 +173,10 @@ class Client:
             raise OutcomeUnknown("invalid AgentMesh response; check before retrying") from exc
         if isinstance(reply, dict):
             if reply.get("ok") is False:
-                raise DaemonRejected(reply.get("error") or "AgentMesh daemon rejected the request")
+                error = reply.get("error")
+                if reply.get("error_code") == "outcome_unknown" or error == "request timed out":
+                    raise OutcomeUnknown(f"{error or 'AgentMesh outcome unknown'}; check before retrying")
+                raise DaemonRejected(error or "AgentMesh daemon rejected the request")
             if reply.get("ok") is True and isinstance(reply.get("result"), dict):
                 return reply["result"]
         raise OutcomeUnknown("invalid AgentMesh receipt; check before retrying")

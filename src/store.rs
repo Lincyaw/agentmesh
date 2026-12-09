@@ -239,10 +239,7 @@ impl Store {
             "harness must be claude, tclaude, codex, tcodex or generic"
         );
         let id = id.unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
-        ensure!(
-            uuid::Uuid::parse_str(&id)? != EVENT_SENDER_ID,
-            "reserved local event sender ID"
-        );
+        uuid::Uuid::parse_str(&id)?;
         let live = self
             .conn
             .query_row("SELECT seen FROM sessions WHERE id=?", [&id], |r| {
@@ -404,7 +401,7 @@ impl Store {
     pub fn event(&mut self, command: LocalEvent) -> Result<Value> {
         match command {
             LocalEvent::Subscribe { session, topic } => {
-                self.validate_event_session(&session)?;
+                self.validate_recipient(&format!("{}/{}", self.node, session))?;
                 validate_topic(&topic)?;
                 let existing: bool = self.conn.query_row(
                     "SELECT EXISTS(SELECT 1 FROM event_subscriptions WHERE session=? AND topic=?)",
@@ -432,7 +429,7 @@ impl Store {
                 Ok(json!({"session":session,"topic":topic,"changed":!existing}))
             }
             LocalEvent::Unsubscribe { session, topic } => {
-                self.validate_event_session(&session)?;
+                self.validate_recipient(&format!("{}/{}", self.node, session))?;
                 validate_topic(&topic)?;
                 let changed = self.conn.execute(
                     "DELETE FROM event_subscriptions WHERE session=? AND topic=?",
@@ -441,7 +438,7 @@ impl Store {
                 Ok(json!({"session":session,"topic":topic,"changed":changed}))
             }
             LocalEvent::List { session } => {
-                self.validate_event_session(&session)?;
+                self.validate_recipient(&format!("{}/{}", self.node, session))?;
                 let topics = self
                     .conn
                     .prepare(
@@ -456,7 +453,7 @@ impl Store {
                 validate_text(&body, "event body", MAX_MESSAGE_BODY)?;
                 let id = uuid::Uuid::new_v4().to_string();
                 let sent_at = now();
-                let from = format!("{}/{}", self.node, EVENT_SENDER_ID);
+                let from = format!("local-event:{}", self.node);
                 let conversation = format!("event:{topic}");
                 let tx = self.conn.transaction()?;
                 let sessions = tx
@@ -495,13 +492,6 @@ impl Store {
                 Ok(json!({"id":id,"topic":topic,"recipients":recipients}))
             }
         }
-    }
-    fn validate_event_session(&self, session: &str) -> Result<()> {
-        ensure!(
-            uuid::Uuid::parse_str(session)? != EVENT_SENDER_ID,
-            "reserved local event sender ID"
-        );
-        self.validate_recipient(&format!("{}/{}", self.node, session))
     }
     pub fn enqueue(&mut self, input: Outgoing) -> Result<Value> {
         let Outgoing {
@@ -571,11 +561,7 @@ impl Store {
     }
     pub fn receive(&mut self, peer: &str, msg: Message) -> Result<()> {
         uuid::Uuid::parse_str(&msg.id)?;
-        let (source, source_session) = split_address(&msg.from)?;
-        ensure!(
-            uuid::Uuid::parse_str(source_session)? != EVENT_SENDER_ID,
-            "local event sender cannot be used for transported messages"
-        );
+        let (source, _) = split_address(&msg.from)?;
         ensure!(
             source == peer,
             "sender identity does not match authenticated peer"
@@ -745,7 +731,11 @@ mod tests {
             let node = iroh::SecretKey::generate().public().to_string();
             let path = root.join("mailbox.sqlite");
             let mut db = Store::open(&path, node.clone())?;
-            let a = db.register(None, "a".into(), "generic".into())?;
+            let a = db.register(
+                Some(uuid::Uuid::nil().to_string()),
+                "a".into(),
+                "generic".into(),
+            )?;
             let b = db.register(None, "b".into(), "codex".into())?;
             let c = db.register(None, "c".into(), "generic".into())?;
             let (a_id, b_id) = (a.session.id.clone(), b.session.id.clone());
@@ -803,6 +793,10 @@ mod tests {
             assert_eq!(inbox[0]["message"]["id"], event_id);
             assert_eq!(inbox[0]["message"]["body"], "build succeeded");
             assert_eq!(inbox[0]["message"]["conversation"], "event:build.finished");
+            assert_eq!(
+                inbox[0]["message"]["from"],
+                format!("local-event:{}", db.node)
+            );
             Ok(())
         })();
         let removed = std::fs::remove_dir_all(&root);
@@ -812,37 +806,29 @@ mod tests {
     }
 
     #[test]
-    fn local_event_sender_cannot_be_registered_or_transported() {
+    fn transport_accepts_nil_sessions_and_rejects_local_event_senders() -> Result<()> {
         let mut db = database();
-        assert!(
-            db.register(
-                Some(EVENT_SENDER_ID.to_string()),
-                "reserved".into(),
-                "generic".into()
-            )
-            .is_err()
-        );
-        let recipient = db
-            .register(None, "subscriber".into(), "generic".into())
-            .unwrap();
+        let nil = uuid::Uuid::nil().to_string();
+        let recipient = db.register(Some(nil.clone()), "recipient".into(), "generic".into())?;
         let peer = iroh::SecretKey::generate().public().to_string();
-        let message = Message {
+        let mut message = Message {
             id: uuid::Uuid::new_v4().to_string(),
-            from: format!("{peer}/{EVENT_SENDER_ID}"),
+            from: format!("local-event:{peer}"),
             to: recipient.session.address,
-            body: "not a local event".into(),
+            body: "build succeeded".into(),
             conversation: "event:build.finished".into(),
             reply_to: None,
             sent_at: now(),
         };
-        assert!(db.receive(&peer, message).is_err());
-        assert!(
-            db.inbox(&recipient.session.id, &recipient.execution, 10)
-                .unwrap()
-                .as_array()
-                .unwrap()
-                .is_empty()
+        assert!(db.receive(&peer, message.clone()).is_err());
+        assert_eq!(db.inbox(&nil, &recipient.execution, 10)?, json!([]));
+        message.from = format!("{peer}/{nil}");
+        db.receive(&peer, message)?;
+        assert_eq!(
+            db.inbox(&nil, &recipient.execution, 10)?[0]["message"]["from"],
+            format!("{peer}/{nil}")
         );
+        Ok(())
     }
 
     #[test]

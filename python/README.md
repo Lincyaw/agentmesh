@@ -1,8 +1,8 @@
 # AgentMesh Python SDK
 
 A standard-library-only client for the [AgentMesh daemon](../README.md) on
-macOS and Linux. Requires Python 3.10+ and a running daemon that supports
-`agentmesh event`. No CLI subprocess, broker, or Python runtime dependency.
+macOS and Linux. Requires Python 3.10+ and a running AgentMesh daemon v0.6.0
+or later for topic events. No CLI subprocess, broker, or Python runtime dependency.
 
 From the repository root:
 
@@ -52,7 +52,7 @@ credential because it uses the private local daemon socket.
 The SDK does not start a daemon or retry writes. `DaemonUnavailable` means
 the connection failed; `DaemonRejected` means the daemon returned an error.
 If you get `OutcomeUnknown`, check the inbox or delivery state before
-retrying: the request may have been applied before the connection dropped.
+retrying. The daemon may have applied the request after a timeout or disconnect.
 
 ```sh
 PYTHONPATH=python python -m unittest discover -s python/tests -v

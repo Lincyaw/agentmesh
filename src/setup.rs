@@ -551,6 +551,15 @@ pub async fn ensure_daemon(dir: &Path) -> Result<()> {
             != 0,
         "installed daemon binary is not executable"
     );
+    let installed = Command::new(&binary)
+        .arg("--version")
+        .output()
+        .context("could not check installed daemon version")?;
+    let expected = concat!("agentmesh ", env!("CARGO_PKG_VERSION"));
+    ensure!(
+        installed.status.success() && installed.stdout.trim_ascii() == expected.as_bytes(),
+        "installed daemon version differs from this CLI; run agentmesh setup to upgrade"
+    );
     let log = OpenOptions::new()
         .create(true)
         .append(true)
@@ -609,7 +618,11 @@ pub async fn ensure_daemon(dir: &Path) -> Result<()> {
         command.spawn().context("failed to start local daemon")?,
     ));
     for _ in 0..100 {
-        if local::call(dir, Request::Status).await.is_ok() {
+        if let Ok(status) = local::call(dir, Request::Status).await {
+            ensure!(
+                status["version"] == env!("CARGO_PKG_VERSION"),
+                "running daemon version differs from this CLI"
+            );
             return Ok(());
         }
         let _status = child.0.as_mut().unwrap().try_wait()?;
