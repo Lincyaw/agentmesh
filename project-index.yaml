@@ -19,11 +19,11 @@ requirements:
     tests: [{path: src/store.rs}, {path: tests/test_interop.py}]
     docs: [{path: README.md}, {path: docs/architecture.md}, {path: docs/validation.md}]
   - id: REQ-003
-    title: Session directory and MCP
+    title: Native session directory
     priority: P0
     status: tested
-    description: Isolated MCP sessions register, renew leases and discover trusted remote sessions.
-    code: [{path: src/mcp.rs}, {path: src/store.rs}, {path: src/daemon.rs}]
+    description: Register native session IDs and discover local and trusted remote sessions.
+    code: [{path: src/native.rs}, {path: src/store/native.rs}, {path: src/daemon.rs}]
     tests: [{path: src/store.rs}, {path: tests/test_interop.py}]
     docs: [{path: README.md}, {path: docs/architecture.md}, {path: docs/validation.md}]
   - id: REQ-004
@@ -39,25 +39,25 @@ requirements:
     priority: P0
     status: tested
     description: Explicit address groups support durable delivery to local and remote sessions.
-    code: [{path: src/store.rs}, {path: src/mcp.rs}]
+    code: [{path: src/store.rs}, {path: src/main.rs}]
     tests: [{path: src/store.rs}, {path: tests/test_interop.py}]
     docs: [{path: README.md}, {path: docs/architecture.md}, {path: docs/validation.md}]
   - id: REQ-006
     title: Claude and Codex CLI adapters
     priority: P0
     status: tested
-    description: Automatically attach native sessions and issue attributed inbox reminders while retaining shell and file approval policies.
-    code: [{path: src/wake.rs}, {path: src/mcp.rs}, {path: src/main.rs}]
+    description: Register native sessions on first CLI use and issue attributed inbox reminders while retaining shell and file approval policies.
+    code: [{path: src/wake.rs}, {path: src/main.rs}]
     tests: [{path: tests/test_interop.py}, {path: tests/live_codex.py}, {path: tests/live_claude.py}, {path: tests/live_claude_model.py}]
     docs: [{path: README.md}, {path: docs/architecture.md}, {path: docs/validation.md}]
 
-    notes: tclaude model idle wake, read, reply and acknowledgement verified; codex and tcodex real MCP receive/reply and queue acceptance verified.
+    notes: Tested with local queue recorders and a Claude socket fixture.
   - id: REQ-007
-    title: Shared setup for four CLI entry points
+    title: Shared CLI installation
     priority: P0
     status: tested
-    description: Merge four default configuration files, preserve existing settings, install a stable binary and lazily start one local daemon.
-    code: [{path: src/setup.rs}, {path: src/main.rs}, {path: src/mcp.rs}]
+    description: Install a stable binary, clean up legacy integrations and start one local daemon on demand.
+    code: [{path: src/setup.rs}, {path: src/main.rs}, {path: src/native.rs}]
     tests: [{path: tests/test_setup.py}, {path: tests/test_interop.py}]
     docs: [{path: README.md}, {path: docs/architecture.md}, {path: docs/validation.md}]
   - id: REQ-008
@@ -81,11 +81,11 @@ requirements:
     title: Automatic native session binding
     priority: P0
     status: tested
-    description: Native Claude environment and Codex lifecycle hooks attach each session automatically and fence all tools to the correct native thread.
-    code: [{path: src/mcp.rs}, {path: src/setup.rs}, {path: src/wake.rs}]
+    description: The CLI registers native IDs and pins Codex delivery to the originating entry and home.
+    code: [{path: src/native.rs}, {path: src/setup.rs}, {path: src/wake.rs}]
     tests: [{path: tests/test_auto_binding.py}, {path: tests/test_setup.py}, {path: tests/live_claude_model.py}, {path: tests/live_codex_model.py}, {path: tests/live_codex.py}]
     docs: [{path: README.md}, {path: docs/architecture.md}, {path: docs/validation.md}]
-    notes: Native bindings and MCP interoperability verified for all four labels; tclaude and official Codex models passed idle reply/ack, while the configured tcodex model returned upstream HTTP 429.
+    notes: Verified queue availability for all four local Codex entry points and simulated routing across profiles.
   - id: REQ-011
     title: Public documentation, website and releases
     priority: P1
@@ -99,7 +99,7 @@ requirements:
     priority: P0
     status: tested
     description: Local coding agents discover granted workspaces and perform bounded text file, listing and search operations through authenticated iroh, retaining harness approval and execution leases.
-    code: [{path: src/execution.rs}, {path: src/workspace_files.rs}, {path: src/protocol.rs}, {path: src/daemon.rs}, {path: src/mcp.rs}, {path: src/main.rs}]
+    code: [{path: src/execution.rs}, {path: src/workspace_files.rs}, {path: src/protocol.rs}, {path: src/daemon.rs}, {path: src/main.rs}]
     tests: [{path: tests/test_remote.py}, {path: tests/test_auto_binding.py}]
     docs: [{path: README.md}, {path: docs/remote-workspaces.md}, {path: docs/architecture.md}]
   - id: REQ-013
@@ -107,7 +107,7 @@ requirements:
     priority: P0
     status: tested
     description: Explicit execute grants permit asynchronous jobs with caller-scoped request deduplication, persisted bounded output, UTF-8-safe byte cursors, timeout/cancellation, revocation, and interruption without replay after restart.
-    code: [{path: src/execution.rs}, {path: src/daemon.rs}, {path: src/mcp.rs}, {path: src/main.rs}]
+    code: [{path: src/execution.rs}, {path: src/daemon.rs}, {path: src/main.rs}]
     tests: [{path: tests/test_remote.py}]
     docs: [{path: docs/remote-workspaces.md}, {path: docs/architecture.md}, {path: docs/validation.md}]
   - id: REQ-014

@@ -1,7 +1,7 @@
 mod daemon;
 mod execution;
 mod local;
-mod mcp;
+mod native;
 mod network;
 mod onboard;
 mod protocol;
@@ -21,9 +21,19 @@ use std::path::PathBuf;
 #[derive(Parser)]
 #[command(
     version,
-    about = "Peer-to-peer mailboxes for Claude Code and Codex CLI sessions"
+    about = "Send messages directly to Codex and Claude sessions",
+    after_help = "Run inside each native session
+  agentmesh whoami               Register this session and show its ID
+  agentmesh sessions             Find local recipients
+  agentmesh send SESSION 'Hi'    Use node/SESSION across machines
+  agentmesh inbox                Read pending messages
+  agentmesh reply ID 'Done'      Reply to a message
+  agentmesh ack ID               Confirm it was processed
+
+Use agentmesh session inspect to check delivery and agentmesh event --help for subscriptions."
 )]
 struct Cli {
+    /// Use the daemon's data directory.
     #[arg(long, global = true, env = "AGENTMESH_DATA_DIR")]
     data_dir: Option<PathBuf>,
     #[command(subcommand)]
@@ -31,59 +41,121 @@ struct Cli {
 }
 #[derive(Subcommand)]
 enum Command {
+    /// Show local delivery routes. Use session list for offline and remote sessions.
+    Sessions,
+    /// Register the native session. Codex entry is inferred from CODEX_HOME.
+    #[command(
+        after_help = "Supported entries: codex, tcodex, codex-proxy, codex-proxy2, claude, tclaude.
+Set AGENTMESH_ENTRY for an ambiguous environment. Each session ID belongs to one entry."
+    )]
+    Whoami,
+    /// Send to a local session ID or a remote node/session address.
+    Send { session: String, text: String },
+    /// Read pending messages. Use ack to clear processed IDs.
+    #[command(
+        after_help = "One reminder per session until you read or acknowledge new messages.
+Later arrivals stay silent until then. A partial read keeps older pages quiet.
+Run agentmesh ack ID... after processing each page, then repeat agentmesh inbox until empty."
+    )]
+    Inbox {
+        /// Only local events from this exact topic.
+        #[arg(long)]
+        topic: Option<String>,
+        /// Only events from this subscription.
+        #[arg(long)]
+        subscription_id: Option<String>,
+        /// Maximum number of messages (1..100).
+        #[arg(long, default_value_t = 20)]
+        limit: usize,
+    },
+    /// Reply to the original sender in the same conversation.
+    Reply { id: String, text: String },
+    /// Acknowledge one or more processed message IDs.
+    Ack {
+        #[arg(required = true)]
+        ids: Vec<String>,
+    },
+    /// Subscribe the current session to an exact topic.
+    Subscribe { topic: String },
+    /// Remove a subscription from the current session.
+    Unsubscribe { topic: String },
+    /// List this session's subscriptions.
+    Subscriptions,
+    /// Stop native delivery until this session uses AgentMesh again.
+    Disconnect,
     /// Publish directories and manage access on this machine.
     #[command(subcommand)]
     Workspace(WorkspaceCommand),
     /// Operate an authorized workspace over iroh. All output is JSON.
     #[command(subcommand)]
     Remote(RemoteCommand),
+    /// Create a one-time invitation for another machine.
     #[command(subcommand)]
     Invite(InviteCommand),
     /// Join using a private invitation read from stdin, a file, or AGENTMESH_INVITE_CODE.
     Join {
+        /// Read a private invitation from this file instead of stdin.
         #[arg(long)]
         code_file: Option<PathBuf>,
+        /// Home directory containing the CLI configuration files.
         #[arg(long)]
         config_root: Option<PathBuf>,
+        /// Display name for this machine.
         #[arg(long)]
         name: Option<String>,
         /// Skip OS user-service installation when redeeming a bootstrap invitation.
         #[arg(long)]
         no_service: bool,
     },
-    /// Configure the shared Claude/tclaude and Codex/tcodex MCP entries.
+    /// Install the CLI and daemon. Clean up older AgentMesh integrations.
     Setup {
+        /// Home directory containing the CLI configuration files.
         #[arg(long)]
         config_root: Option<PathBuf>,
+        /// Display name for this machine.
         #[arg(long)]
         name: Option<String>,
+        /// Preview configuration changes without writing files.
         #[arg(long)]
         dry_run: bool,
+        /// Write configuration without starting the daemon.
         #[arg(long)]
         config_only: bool,
     },
+    /// Check connectivity to the configured relay.
     #[command(subcommand)]
     Relay(RelayCommand),
+    /// Run or stop the local service.
     #[command(subcommand)]
     Daemon(Daemon),
+    /// Manage trusted machines and public tickets.
     #[command(subcommand)]
     Peer(Peer),
-    #[command(subcommand)]
+    /// Discover native sessions, inspect delivery or pause reminders.
+    #[command(subcommand, after_help = "agentmesh session inspect UUID")]
     Session(SessionCommand),
-    #[command(subcommand)]
-    Mcp(Mcp),
-    #[command(subcommand)]
+    /// Advanced operations using an explicit private credential file.
+    #[command(
+        subcommand,
+        after_help = "For the current session use agentmesh inbox and agentmesh ack ID.
+For scripts use agentmesh message ack --credential-file FILE --message ID."
+    )]
     Message(MessageCommand),
     /// Subscribe local sessions to events, or publish an event from this machine.
-    #[command(subcommand)]
+    #[command(
+        subcommand,
+        after_help = "Try a local event
+  agentmesh event subscribe build.done --session UUID
+  echo done | agentmesh event publish build.done
+  agentmesh session inspect UUID
+
+Omit --session inside a native session. Use agentmesh inbox --topic build.done."
+    )]
     Event(EventCommand),
+    /// Manage named sets of recipient addresses.
     #[command(subcommand)]
     Group(GroupCommand),
-    /// Print a harness MCP configuration without modifying existing settings.
-    Config {
-        #[arg(long,value_parser=["claude","tclaude","codex","tcodex","generic"])]
-        harness: String,
-    },
+    /// Show daemon version and local node status.
     Status,
 }
 
@@ -91,19 +163,24 @@ enum Command {
 enum WorkspaceCommand {
     /// Publish an existing directory without granting remote access.
     Add {
+        /// Local workspace name.
         #[arg(long)]
         name: String,
+        /// Existing directory to publish.
         #[arg(long)]
         path: PathBuf,
     },
     /// List locally published workspaces and grants.
     List,
-    /// Replace a paired machine's grant; reading is always included.
+    /// Replace a machine's grant, including read access.
     Grant {
+        /// Local workspace name.
         #[arg(long)]
         name: String,
+        /// Paired machine ID from peer list.
         #[arg(long)]
         peer: String,
+        /// Allow file writes in this workspace.
         #[arg(long)]
         write: bool,
         /// Allow commands with this daemon account's permissions (not sandboxed).
@@ -112,13 +189,16 @@ enum WorkspaceCommand {
     },
     /// Revoke access and cancel this machine's active jobs in the workspace.
     Revoke {
+        /// Local workspace name.
         #[arg(long)]
         name: String,
+        /// Paired machine ID from peer list.
         #[arg(long)]
         peer: String,
     },
-    /// Unpublish a workspace and cancel active jobs; leaves workspace files intact.
+    /// Unpublish a workspace and cancel active jobs while keeping files intact.
     Remove {
+        /// Local workspace name.
         #[arg(long)]
         name: String,
     },
@@ -130,88 +210,118 @@ enum WorkspaceCommand {
 enum RemoteCommand {
     /// Discover authorized workspaces. Omit --node to query all paired machines.
     List {
+        /// Target machine ID.
         #[arg(long)]
         node: Option<String>,
     },
     /// List up to 200 entries without following symlinks.
     Files {
+        /// Target machine ID.
         #[arg(long)]
         node: String,
+        /// Workspace name from remote list.
         #[arg(long)]
         workspace: String,
+        /// Path relative to the workspace root.
         #[arg(long, default_value = ".")]
         path: String,
     },
     /// Read a UTF-8 file (64 KiB maximum), including its SHA-256.
     Read {
+        /// Target machine ID.
         #[arg(long)]
         node: String,
+        /// Workspace name from remote list.
         #[arg(long)]
         workspace: String,
+        /// Path relative to the workspace root.
         #[arg(long)]
         path: String,
     },
     /// Atomically create or replace a UTF-8 file. Read first to obtain its hash.
     Write {
+        /// Target machine ID.
         #[arg(long)]
         node: String,
+        /// Workspace name from remote list.
         #[arg(long)]
         workspace: String,
+        /// Path relative to the workspace root.
         #[arg(long)]
         path: String,
+        /// Read replacement text from this local file.
         #[arg(long)]
         content_file: PathBuf,
+        /// Hash from remote read. Omit when creating a new file.
         #[arg(long)]
         expected_sha256: Option<String>,
     },
     /// Search UTF-8 files for literal text, with bounded results.
     Search {
+        /// Target machine ID.
         #[arg(long)]
         node: String,
+        /// Workspace name from remote list.
         #[arg(long)]
         workspace: String,
+        /// Path relative to the workspace root.
         #[arg(long, default_value = ".")]
         path: String,
+        /// Literal search text.
         #[arg(long)]
         query: String,
     },
-    /// Start a job; retry the SAME request ID after an uncertain response.
+    /// Start a job. Retry with the same request ID after an uncertain response.
     Execute {
+        /// Target machine ID.
         #[arg(long)]
         node: String,
+        /// Workspace name from remote list.
         #[arg(long)]
         workspace: String,
+        /// Path relative to the workspace root.
         #[arg(long, default_value = ".")]
         path: String,
+        /// Command to execute in the remote workspace.
         #[arg(long)]
         command: String,
+        /// Unique ID for this job. Reuse it only for retries.
         #[arg(long)]
         request_id: String,
+        /// Maximum runtime in seconds.
         #[arg(long, default_value_t = 300)]
         timeout_seconds: u64,
     },
     /// Read job status and output from byte cursors. Use --node local for administration.
     Job {
+        /// Target machine ID.
         #[arg(long)]
         node: String,
+        /// Job ID returned by remote execute.
         #[arg(long)]
         job: String,
+        /// Start reading standard output at this byte offset.
         #[arg(long, default_value_t = 0)]
         stdout_cursor: u64,
+        /// Start reading standard error at this byte offset.
         #[arg(long, default_value_t = 0)]
         stderr_cursor: u64,
     },
     /// List the most recent 100 jobs belonging to this machine.
     Jobs {
+        /// Target machine ID.
         #[arg(long)]
         node: String,
+        /// Workspace name from remote list.
         #[arg(long)]
         workspace: String,
     },
     /// Cancel a job and kill its process group.
     Cancel {
+        /// Target machine ID.
         #[arg(long)]
         node: String,
+        /// Job ID returned by remote execute.
         #[arg(long)]
         job: String,
     },
@@ -221,6 +331,7 @@ enum RemoteCommand {
 enum InviteCommand {
     /// Create a single-use invitation, valid for ten minutes by default.
     Create {
+        /// Invitation lifetime in seconds.
         #[arg(long, default_value_t = 600)]
         ttl_seconds: u64,
         /// Include private relay configuration and a dedicated controller workspace grant.
@@ -240,16 +351,22 @@ enum Daemon {
     Stop,
     /// Run the foreground daemon. Use launchd/systemd to supervise it.
     Run {
+        /// Display name for this machine.
         #[arg(long)]
         name: String,
+        /// Use this relay URL.
         #[arg(long, conflicts_with = "no_relay")]
         relay_url: Option<String>,
+        /// Private file containing a single relay access token.
         #[arg(long, env = "AGENTMESH_RELAY_TOKEN_FILE", requires = "relay_url")]
         relay_token_file: Option<PathBuf>,
+        /// Use direct connections only.
         #[arg(long)]
         no_relay: bool,
+        /// Route traffic through the configured relay only.
         #[arg(long, conflicts_with = "no_relay", requires = "relay_url")]
         relay_only: bool,
+        /// Local IP address and port to listen on.
         #[arg(long, default_value = "0.0.0.0:43291")]
         bind_addr: String,
         /// Use this DNS server for relay hostnames instead of system DNS. No public fallback.
@@ -266,112 +383,164 @@ enum Peer {
     Ticket,
     /// Trust a public ticket. Both machines must import each other's tickets.
     Add {
+        /// Public ticket printed by peer ticket.
         #[arg(long, conflicts_with = "ticket_file")]
         ticket: Option<String>,
+        /// Read the public ticket from a file.
         #[arg(long, required_unless_present = "ticket")]
         ticket_file: Option<PathBuf>,
     },
+    /// List trusted machines.
     List,
 }
 #[derive(Subcommand)]
 enum SessionCommand {
+    /// Show local bindings, topics and unacknowledged counts. Optionally specify one UUID.
+    #[command(
+        after_help = "Without UUID, shows up to 200 active, subscribed or pending sessions.
+stale_subscription means offline. Use event move for future events.
+submitted means queued once. Read messages stay silent even before acknowledgement.
+Times are Unix milliseconds. A paused session still receives messages."
+    )]
+    Inspect {
+        /// Session ID from AgentMesh whoami.
+        #[arg(value_name = "UUID")]
+        session: Option<String>,
+    },
+    /// Pause native reminders for a session. Incoming messages are kept.
+    Pause {
+        /// Session ID from AgentMesh whoami.
+        #[arg(value_name = "UUID")]
+        session: String,
+    },
+    /// Resume eligible reminders. Already submitted or read messages stay silent.
+    Resume {
+        /// Session ID from AgentMesh whoami.
+        #[arg(value_name = "UUID")]
+        session: String,
+    },
     /// Discover local sessions and sessions on paired machines.
     List {
+        /// Target machine ID.
         #[arg(long)]
         node: Option<String>,
+        /// Continue from the previous page cursor.
         #[arg(long, requires = "node")]
         after: Option<String>,
-    },
-    /// Attach a live MCP session. Run Claude attachment from its own Bash tool.
-    Attach {
-        #[arg(long)]
-        session: String,
-        #[arg(long,value_parser=["claude","tclaude","codex","tcodex"])]
-        harness: String,
-        #[arg(long)]
-        thread: Option<String>,
-        #[arg(long)]
-        codex_binary: Option<PathBuf>,
-    },
-}
-#[derive(Subcommand)]
-enum Mcp {
-    /// Serve MCP over stdio. Each invocation owns one distinct session.
-    Serve {
-        #[arg(long)]
-        session: Option<String>,
-        #[arg(long, default_value = "session")]
-        name: String,
-        #[arg(long,default_value="generic",value_parser=["claude","tclaude","codex","tcodex","generic"])]
-        harness: String,
     },
 }
 #[derive(Subcommand)]
 enum MessageCommand {
     /// Send using a session's private execution credential file.
     Send {
+        /// Private session registration file.
         #[arg(long)]
         credential_file: PathBuf,
+        /// Full node/session address. Repeat for multiple recipients.
         #[arg(long, required_unless_present = "group", conflicts_with = "group")]
         to: Vec<String>,
+        /// Named group instead of individual addresses.
         #[arg(long)]
         group: Option<String>,
+        /// Read UTF-8 text from a file (up to 64 KiB).
         #[arg(long)]
         body_file: PathBuf,
+        /// Conversation ID to keep replies together.
         #[arg(long)]
         conversation: Option<String>,
+        /// Original message ID when replying.
         #[arg(long)]
         reply_to: Option<String>,
     },
+    /// Read unacknowledged messages. Use ack after accepting them.
     Inbox {
+        /// Only local events matching this exact topic.
+        #[arg(long)]
+        topic: Option<String>,
+        /// Only events from the subscription ID shown by event list.
+        #[arg(long)]
+        subscription_id: Option<String>,
+        /// Private session registration file.
         #[arg(long)]
         credential_file: PathBuf,
+        /// Maximum unacknowledged messages to read (1 to 100).
         #[arg(long, default_value_t = 20)]
         limit: usize,
     },
+    /// Confirm accepted message IDs. Repeat --message for multiple IDs.
     Ack {
+        /// Private session registration file.
         #[arg(long)]
         credential_file: PathBuf,
+        /// Accepted message UUID.
         #[arg(long, required = true)]
         message: Vec<String>,
     },
+    /// Show the last 100 outgoing deliveries and errors.
     Deliveries,
 }
 #[derive(Subcommand)]
 enum EventCommand {
-    /// Subscribe a local session UUID to an exact topic.
-    Subscribe {
+    /// Move one exact subscription. Existing messages stay in the source session.
+    #[command(after_help = "agentmesh event move build.done --from OLD_UUID --to NEW_UUID")]
+    Move {
+        /// Source session UUID.
         #[arg(long)]
-        session: String,
+        from: String,
+        /// Destination session UUID from whoami.
+        #[arg(long)]
+        to: String,
+        topic: String,
+    },
+    /// Subscribe a session to an exact topic.
+    #[command(after_help = "agentmesh event subscribe build.done --session UUID
+Repeat to get the same subscription ID. Use event list to see all IDs.")]
+    Subscribe {
+        /// Local UUID from whoami. Defaults to this session.
+        #[arg(long)]
+        session: Option<String>,
+        /// Exact topic such as build.done. No wildcards.
         topic: String,
     },
     /// Stop future delivery to this session for a topic.
     Unsubscribe {
+        /// Local UUID from whoami. Defaults to this session.
         #[arg(long)]
-        session: String,
+        session: Option<String>,
+        /// Exact topic such as build.done. No wildcards.
         topic: String,
     },
     /// List the topics subscribed to by this local session.
     List {
+        /// Local UUID from whoami. Defaults to this session.
         #[arg(long)]
-        session: String,
+        session: Option<String>,
     },
     /// Publish text to subscribers. Reads stdin if --body-file is omitted.
+    #[command(after_help = "echo done | agentmesh event publish build.done
+An empty recipients list means no local subscription matched.")]
     Publish {
+        /// Exact topic such as build.done. No wildcards.
         topic: String,
+        /// Read UTF-8 text from a file (up to 64 KiB).
         #[arg(long)]
         body_file: Option<PathBuf>,
     },
 }
 #[derive(Subcommand)]
 enum GroupCommand {
+    /// Replace group membership. Repeat --member for each address.
     Set {
+        /// Local group name.
         #[arg(long)]
         name: String,
+        /// Full node/session address.
         #[arg(long, required = true)]
         member: Vec<String>,
     },
+    /// List named groups.
     List {
+        /// Continue from the previous page cursor.
         #[arg(long)]
         after: Option<String>,
     },
@@ -398,12 +567,120 @@ async fn execute(cli: Cli) -> Result<()> {
     let dir = std::path::absolute(dir)?;
     if matches!(
         &cli.command,
-        Command::Workspace(_) | Command::Remote(_) | Command::Event(_)
+        Command::Workspace(_)
+            | Command::Remote(_)
+            | Command::Event(_)
+            | Command::Session(_)
+            | Command::Sessions
+            | Command::Whoami
+            | Command::Send { .. }
+            | Command::Inbox { .. }
+            | Command::Reply { .. }
+            | Command::Ack { .. }
+            | Command::Subscribe { .. }
+            | Command::Unsubscribe { .. }
+            | Command::Subscriptions
+            | Command::Disconnect
     ) && dir.join("daemon.json").exists()
     {
         setup::ensure_daemon(&dir).await?;
     }
     let request = match cli.command {
+        Command::Sessions => {
+            let mut report = local::call(&dir, Request::Inspect { session: None }).await?;
+            let rows = report["sessions"]
+                .as_array_mut()
+                .context("missing session list")?;
+            rows.retain(|row| row["online"] == true && row["attached"] == true);
+            for row in rows {
+                *row =
+                    json!({"id": row["session"], "entry": row["harness"], "paused": row["paused"]});
+            }
+            println!("{}", serde_json::to_string_pretty(&report)?);
+            return Ok(());
+        }
+        Command::Whoami => {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&native::current(&dir).await?.session)?
+            );
+            return Ok(());
+        }
+        Command::Send { session, text } => {
+            let reg = native::current(&dir).await?;
+            let to = if session.contains('/') {
+                session
+            } else {
+                let (node, _) = split_address(&reg.session.address)?;
+                format!("{node}/{}", uuid::Uuid::parse_str(&session)?)
+            };
+            Request::Send(Outgoing {
+                from: reg.session.id,
+                execution: reg.execution,
+                to: vec![to],
+                body: text,
+                group: None,
+                conversation: None,
+                reply_to: None,
+            })
+        }
+        Command::Inbox {
+            topic,
+            subscription_id,
+            limit,
+        } => {
+            let reg = native::current(&dir).await?;
+            Request::Inbox {
+                id: reg.session.id,
+                execution: reg.execution,
+                topic,
+                subscription_id,
+                limit,
+            }
+        }
+        Command::Reply { id, text } => {
+            let reg = native::current(&dir).await?;
+            Request::Reply {
+                lease: ExecutionLease {
+                    id: reg.session.id,
+                    execution: reg.execution,
+                },
+                message: id,
+                body: text,
+            }
+        }
+        Command::Ack { ids } => {
+            let reg = native::current(&dir).await?;
+            Request::Ack {
+                id: reg.session.id,
+                execution: reg.execution,
+                messages: ids,
+            }
+        }
+        Command::Disconnect => {
+            let reg = native::current(&dir).await?;
+            Request::Retire {
+                id: reg.session.id,
+                execution: reg.execution,
+            }
+        }
+        Command::Subscribe { topic } => Request::Event {
+            command: LocalEvent::Subscribe {
+                session: event_session(&dir, None).await?,
+                topic,
+            },
+        },
+        Command::Unsubscribe { topic } => Request::Event {
+            command: LocalEvent::Unsubscribe {
+                session: event_session(&dir, None).await?,
+                topic,
+            },
+        },
+        Command::Subscriptions => Request::Event {
+            command: LocalEvent::List {
+                session: event_session(&dir, None).await?,
+            },
+        },
         Command::Workspace(command) => {
             let command = match command {
                 WorkspaceCommand::Add { name, path } => WorkspaceAdmin::Add {
@@ -593,37 +870,6 @@ async fn execute(cli: Cli) -> Result<()> {
             })
             .await;
         }
-        Command::Mcp(Mcp::Serve {
-            session,
-            name,
-            harness,
-        }) => return mcp::serve(dir, session, name, harness).await,
-        Command::Config { harness } => {
-            let binary = std::env::current_exe()?;
-            let args = vec![
-                "--data-dir".to_string(),
-                dir.to_string_lossy().into(),
-                "mcp".into(),
-                "serve".into(),
-                "--harness".into(),
-                harness.clone(),
-            ];
-            if ["codex", "tcodex"].contains(&harness.as_str()) {
-                println!(
-                    "[mcp_servers.agentmesh]\ncommand = {}\nargs = {}",
-                    serde_json::to_string(&binary)?,
-                    serde_json::to_string(&args)?
-                );
-            } else {
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(
-                        &json!({"mcpServers":{"agentmesh":{"command":binary,"args":args}}})
-                    )?
-                );
-            }
-            return Ok(());
-        }
         Command::Status => Request::Status,
         Command::Relay(RelayCommand::Check) => Request::RelayCheck,
         Command::Peer(Peer::Ticket) => Request::Ticket,
@@ -639,38 +885,17 @@ async fn execute(cli: Cli) -> Result<()> {
                     .to_string(),
             },
         },
+        Command::Session(SessionCommand::Inspect { session }) => Request::Inspect { session },
+        Command::Session(SessionCommand::Pause { session }) => Request::Reminders {
+            session,
+            paused: true,
+        },
+        Command::Session(SessionCommand::Resume { session }) => Request::Reminders {
+            session,
+            paused: false,
+        },
         Command::Session(SessionCommand::List { node, after }) => {
             Request::Directory { node, after }
-        }
-        Command::Session(SessionCommand::Attach {
-            session,
-            harness,
-            thread,
-            codex_binary,
-        }) => {
-            let target = if ["claude", "tclaude"].contains(&harness.as_str()) {
-                ensure!(
-                    thread.is_none() && codex_binary.is_none(),
-                    "Codex options do not apply to Claude"
-                );
-                WakeTarget::Claude {
-                    socket: std::env::var("CLAUDE_CODE_MESSAGING_SOCKET")
-                        .context("run attachment from the target Claude session's Bash tool")?,
-                    token: std::env::var("CLAUDE_CODE_MESSAGING_TOKEN").ok(),
-                }
-            } else {
-                let binary = codex_binary
-                    .context("provide --codex-binary with an absolute executable path")?;
-                WakeTarget::Codex {
-                    binary: binary.to_string_lossy().into(),
-                    thread: thread.context("provide --thread with the target Codex thread UUID")?,
-                    home: std::env::var("CODEX_HOME").ok(),
-                }
-            };
-            Request::Attach {
-                id: session,
-                target,
-            }
         }
         Command::Group(GroupCommand::Set { name, member }) => Request::GroupSet {
             name,
@@ -679,13 +904,18 @@ async fn execute(cli: Cli) -> Result<()> {
         Command::Group(GroupCommand::List { after }) => Request::Groups { after },
         Command::Event(command) => Request::Event {
             command: match command {
-                EventCommand::Subscribe { session, topic } => {
-                    LocalEvent::Subscribe { session, topic }
-                }
-                EventCommand::Unsubscribe { session, topic } => {
-                    LocalEvent::Unsubscribe { session, topic }
-                }
-                EventCommand::List { session } => LocalEvent::List { session },
+                EventCommand::Move { from, to, topic } => LocalEvent::Move { from, to, topic },
+                EventCommand::Subscribe { session, topic } => LocalEvent::Subscribe {
+                    session: event_session(&dir, session).await?,
+                    topic,
+                },
+                EventCommand::Unsubscribe { session, topic } => LocalEvent::Unsubscribe {
+                    session: event_session(&dir, session).await?,
+                    topic,
+                },
+                EventCommand::List { session } => LocalEvent::List {
+                    session: event_session(&dir, session).await?,
+                },
                 EventCommand::Publish { topic, body_file } => {
                     let mut body = String::new();
                     read_event_body(&mut body, body_file)?;
@@ -704,7 +934,7 @@ async fn execute(cli: Cli) -> Result<()> {
         }) => {
             let reg = credential(&credential_file)?;
             Request::Send(Outgoing {
-                from: reg.session.id,
+                from: reg.id,
                 execution: reg.execution,
                 to,
                 group,
@@ -714,12 +944,16 @@ async fn execute(cli: Cli) -> Result<()> {
             })
         }
         Command::Message(MessageCommand::Inbox {
+            topic,
+            subscription_id,
             credential_file,
             limit,
         }) => {
             let reg = credential(&credential_file)?;
             Request::Inbox {
-                id: reg.session.id,
+                topic,
+                subscription_id,
+                id: reg.id,
                 execution: reg.execution,
                 limit,
             }
@@ -730,7 +964,7 @@ async fn execute(cli: Cli) -> Result<()> {
         }) => {
             let reg = credential(&credential_file)?;
             Request::Ack {
-                id: reg.session.id,
+                id: reg.id,
                 execution: reg.execution,
                 messages: message,
             }
@@ -739,6 +973,13 @@ async fn execute(cli: Cli) -> Result<()> {
     let value: Value = local::call(&dir, request).await?;
     println!("{}", serde_json::to_string_pretty(&value)?);
     Ok(())
+}
+
+async fn event_session(dir: &std::path::Path, session: Option<String>) -> Result<String> {
+    if let Some(id) = session {
+        return Ok(id);
+    }
+    Ok(native::current(dir).await?.session.id)
 }
 
 fn read_event_body(body: &mut String, path: Option<PathBuf>) -> Result<()> {
@@ -758,14 +999,21 @@ fn read_event_body(body: &mut String, path: Option<PathBuf>) -> Result<()> {
     Ok(())
 }
 
-fn credential(path: &std::path::Path) -> Result<Registration> {
+fn credential(path: &std::path::Path) -> Result<ExecutionLease> {
     use std::os::unix::fs::MetadataExt;
     let metadata = std::fs::symlink_metadata(path)?;
     ensure!(
-        !metadata.file_type().is_symlink()
+        metadata.is_file()
             && metadata.uid() == unsafe { libc::geteuid() }
             && metadata.mode() & 0o077 == 0,
         "credential file must be private and owned by current user"
     );
-    Ok(serde_json::from_slice(&std::fs::read(path)?)?)
+    let bytes = std::fs::read(path)?;
+    if let Ok(reg) = serde_json::from_slice::<Registration>(&bytes) {
+        return Ok(ExecutionLease {
+            id: reg.session.id,
+            execution: reg.execution,
+        });
+    }
+    Ok(serde_json::from_slice(&bytes)?)
 }

@@ -76,10 +76,26 @@ pub const MAX_MESSAGE_BODY: usize = 64 * 1024;
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 pub enum LocalEvent {
-    Subscribe { session: String, topic: String },
-    Unsubscribe { session: String, topic: String },
-    List { session: String },
-    Publish { topic: String, body: String },
+    Move {
+        from: String,
+        to: String,
+        topic: String,
+    },
+    Subscribe {
+        session: String,
+        topic: String,
+    },
+    Unsubscribe {
+        session: String,
+        topic: String,
+    },
+    List {
+        session: String,
+    },
+    Publish {
+        topic: String,
+        body: String,
+    },
 }
 
 pub fn now() -> i64 {
@@ -237,6 +253,23 @@ pub enum Request {
         id: String,
         execution: String,
     },
+    Native {
+        lease: ExecutionLease,
+        entry: String,
+        target: WakeTarget,
+    },
+    Reply {
+        lease: ExecutionLease,
+        message: String,
+        body: String,
+    },
+    Inspect {
+        session: Option<String>,
+    },
+    Reminders {
+        session: String,
+        paused: bool,
+    },
     Attach {
         id: String,
         target: WakeTarget,
@@ -246,6 +279,8 @@ pub enum Request {
     },
     Send(Outgoing),
     Inbox {
+        topic: Option<String>,
+        subscription_id: Option<String>,
         id: String,
         execution: String,
         limit: usize,

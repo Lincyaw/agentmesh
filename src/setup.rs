@@ -57,15 +57,13 @@ pub(crate) fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
     result
 }
 
-fn entry(binary: &Path, dir: &Path, harness: &str) -> Value {
-    json!({"command":binary,"args":["--data-dir",dir,"mcp","serve","--harness",harness]})
-}
-
 pub fn harness_binary(harness: &str) -> Option<PathBuf> {
-    let variable = if harness == "tcodex" {
-        "AGENTMESH_TCODEX_BINARY"
-    } else {
-        "AGENTMESH_CODEX_BINARY"
+    let variable = match harness {
+        "codex" => "AGENTMESH_CODEX_BINARY",
+        "tcodex" => "AGENTMESH_TCODEX_BINARY",
+        "codex-proxy" => "AGENTMESH_CODEX_PROXY_BINARY",
+        "codex-proxy2" => "AGENTMESH_CODEX_PROXY2_BINARY",
+        _ => return None,
     };
     if let Some(path) = std::env::var_os(variable) {
         return Some(PathBuf::from(path));
@@ -102,12 +100,79 @@ pub fn harness_binary(harness: &str) -> Option<PathBuf> {
         .find(|p| p.is_file())
 }
 
-fn resolved_path(path: &Path) -> Result<PathBuf> {
-    if path.exists() {
-        return Ok(path.canonicalize()?);
+// One-way cleanup of entries written by previous AgentMesh installers.
+fn cleanup_codex(path: &Path, old: &str, binary: &Path) -> Result<Vec<u8>> {
+    let mut doc = old
+        .parse::<toml_edit::DocumentMut>()
+        .context("invalid Codex-family TOML; setup made no changes")?;
+    if doc
+        .get("mcp_servers")
+        .and_then(|m| m.get("agentmesh"))
+        .and_then(|s| s.get("command"))
+        .and_then(|v| v.as_str())
+        != binary.to_str()
+    {
+        return Ok(old.as_bytes().to_vec());
     }
-    let parent = path.parent().context("configuration path has no parent")?;
-    Ok(resolved_path(parent)?.join(path.file_name().context("invalid configuration path")?))
+    doc["mcp_servers"]
+        .as_table_like_mut()
+        .unwrap()
+        .remove("agentmesh");
+    if let Some(hooks) = doc.get_mut("hooks").and_then(|h| h.as_table_like_mut()) {
+        let mut remove = Vec::new();
+        if let Some(groups) = hooks
+            .get_mut("SessionStart")
+            .and_then(|v| v.as_array_of_tables_mut())
+        {
+            for (idx, group) in groups.iter().enumerate() {
+                if let Some(list) = group.get("hooks").and_then(|v| v.as_array())
+                    && list.len() == 1
+                    && let Some(h) = list.get(0).and_then(|v| v.as_inline_table())
+                    && h.get("type").and_then(|v| v.as_str()) == Some("mcp_tool")
+                    && h.get("server").and_then(|v| v.as_str()) == Some("agentmesh")
+                    && h.get("tool").and_then(|v| v.as_str()) == Some("whoami")
+                {
+                    remove.push(idx);
+                }
+            }
+            for &idx in remove.iter().rev() {
+                groups.remove(idx);
+            }
+        }
+        if let Some(state) = hooks.get_mut("state").and_then(|v| v.as_table_like_mut()) {
+            for idx in remove {
+                state.remove(&format!("{}:session_start:{idx}:0", path.display()));
+            }
+        }
+    }
+    Ok(doc.to_string().into_bytes())
+}
+
+fn cleanup_claude(old: &str, binary: &Path) -> Result<Vec<u8>> {
+    let mut doc: Value = serde_json::from_str(old).context("invalid Claude settings JSON")?;
+    let mut changed = false;
+    if let Some(servers) = doc.get_mut("mcpServers").and_then(Value::as_object_mut)
+        && servers.get("agentmesh").and_then(|v| v["command"].as_str()) == binary.to_str()
+    {
+        servers.remove("agentmesh");
+        changed = true;
+    }
+    if let Some(allow) = doc
+        .pointer_mut("/permissions/allow")
+        .and_then(Value::as_array_mut)
+    {
+        let n = allow.len();
+        allow.retain(|v| {
+            !v.as_str()
+                .is_some_and(|s| s.starts_with("mcp__agentmesh__"))
+        });
+        changed |= n != allow.len();
+    }
+    if changed {
+        Ok(serde_json::to_vec_pretty(&doc)?)
+    } else {
+        Ok(old.as_bytes().to_vec())
+    }
 }
 
 pub fn install(
@@ -118,64 +183,35 @@ pub fn install(
 ) -> Result<Value> {
     let root = config_root.unwrap_or_else(|| dirs::home_dir().expect("home directory unavailable"));
     let binary = dir.join("bin/agentmesh");
-    let targets = [
-        (root.join(".claude.json"), "claude"),
-        (root.join(".codex/config.toml"), "codex"),
-        (root.join(".tclaude/.claude.json"), "tclaude"),
-        (root.join(".tcodex/config.toml"), "tcodex"),
-    ];
     let mut plans = Vec::new();
-    for (path, harness) in targets {
-        let old = read(&path)?;
-        let bytes = if harness.ends_with("claude") {
-            prepare_claude(old.as_deref(), &binary, dir, harness)?
-        } else {
-            prepare_codex(old.as_deref(), &binary, dir, harness, &path)?
-        };
-        plans.push((path, harness, old, bytes));
-    }
-    for path in [
-        root.join(".claude/settings.json"),
-        root.join(".tclaude/settings.json"),
-    ] {
-        let old = read(&path)?;
-        let mut settings: Value = old
-            .as_deref()
-            .map(serde_json::from_str)
-            .transpose()
-            .context("invalid Claude settings JSON; setup made no changes")?
-            .unwrap_or_else(|| json!({}));
-        ensure!(settings.is_object(), "Claude settings must be an object");
-        if settings.get("crossSessionInbound").is_none() {
-            settings["crossSessionInbound"] = json!("accept");
-        }
-        if settings.get("permissions").is_none() {
-            settings["permissions"] = json!({});
-        }
-        ensure!(
-            settings["permissions"].is_object(),
-            "Claude permissions must be an object"
-        );
-        if settings["permissions"].get("allow").is_none() {
-            settings["permissions"]["allow"] = json!([]);
-        }
-        let allow = settings["permissions"]["allow"]
-            .as_array_mut()
-            .context("Claude permissions.allow must be an array")?;
-        for tool in mailbox_tools() {
-            let rule = json!(format!("mcp__agentmesh__{tool}"));
-            if !allow.contains(&rule) {
-                allow.push(rule);
+    for entry in crate::native::CODEX {
+        let path = root.join(format!(".{entry}/config.toml"));
+        if let Some(old) = read(&path)? {
+            let bytes = cleanup_codex(&path, &old, &binary)?;
+            if old.as_bytes() != bytes {
+                plans.push((path, entry, Some(old), bytes));
             }
         }
-        let bytes = serde_json::to_vec_pretty(&settings)?;
-        plans.push((path, "inbound_policy", old, bytes));
+    }
+    for file in [
+        ".claude.json",
+        ".tclaude/.claude.json",
+        ".claude/settings.json",
+        ".tclaude/settings.json",
+    ] {
+        let path = root.join(file);
+        if let Some(old) = read(&path)? {
+            let bytes = cleanup_claude(&old, &binary)?;
+            if old.as_bytes() != bytes {
+                plans.push((path, "claude", Some(old), bytes));
+            }
+        }
     }
     let configurations = plans
         .iter()
         .map(|(path, harness, _, _)| json!({"path":path,"harnesses":[harness]}))
         .collect::<Vec<_>>();
-    let mut result = json!({"dry_run":dry_run,"binary":binary,"configurations":configurations,"backups":[],"next":"Restart or reconnect MCP in existing sessions. New sessions register automatically."});
+    let mut result = json!({"dry_run":dry_run,"binary":binary,"configurations":configurations,"backups":[],"next":"Run agentmesh whoami inside each native session."});
     if dry_run {
         return Ok(result);
     }
@@ -217,232 +253,6 @@ pub fn install(
         )?;
     }
     Ok(result)
-}
-
-fn prepare_claude(old: Option<&str>, binary: &Path, dir: &Path, harness: &str) -> Result<Vec<u8>> {
-    let mut document: Value = match old {
-        Some(s) => {
-            serde_json::from_str(s).context("invalid Claude-family JSON; setup made no changes")?
-        }
-        None => json!({}),
-    };
-    ensure!(
-        document.is_object(),
-        "Claude-family configuration must be an object"
-    );
-    if document.get("mcpServers").is_none() {
-        document["mcpServers"] = json!({});
-    }
-    ensure!(
-        document["mcpServers"].is_object(),
-        "Claude-family mcpServers must be an object"
-    );
-    if let Some(existing) = document["mcpServers"].get("agentmesh") {
-        ensure!(
-            existing.get("command").and_then(Value::as_str) == binary.to_str(),
-            "{harness} already has an unmanaged agentmesh entry; setup made no changes"
-        );
-    }
-    document["mcpServers"]["agentmesh"] = entry(binary, dir, harness);
-    Ok(serde_json::to_vec_pretty(&document)?)
-}
-
-fn prepare_codex(
-    old: Option<&str>,
-    binary: &Path,
-    dir: &Path,
-    harness: &str,
-    config: &Path,
-) -> Result<Vec<u8>> {
-    let mut document = old
-        .unwrap_or("")
-        .parse::<toml_edit::DocumentMut>()
-        .context("invalid Codex-family TOML; setup made no changes")?;
-    ensure!(
-        document
-            .get("mcp_servers")
-            .is_none_or(|item| item.as_table_like().is_some()),
-        "Codex-family mcp_servers must be a table; setup made no changes"
-    );
-    if let Some(existing) = document
-        .get("mcp_servers")
-        .and_then(|table| table.get("agentmesh"))
-    {
-        ensure!(
-            existing.get("command").and_then(toml_edit::Item::as_str) == binary.to_str(),
-            "{harness} already has an unmanaged agentmesh entry; setup made no changes"
-        );
-    }
-    document["mcp_servers"]["agentmesh"]["command"] =
-        toml_edit::value(binary.to_string_lossy().as_ref());
-    let mut args = toml_edit::Array::new();
-    for value in [
-        "--data-dir",
-        dir.to_str().context("data directory must be UTF-8")?,
-        "mcp",
-        "serve",
-        "--harness",
-        harness,
-    ] {
-        args.push(value);
-    }
-    document["mcp_servers"]["agentmesh"]["args"] = toml_edit::value(args);
-    if document["mcp_servers"]["agentmesh"]
-        .get("required")
-        .is_none()
-    {
-        document["mcp_servers"]["agentmesh"]["required"] = toml_edit::value(true);
-    }
-    ensure!(
-        document["mcp_servers"]["agentmesh"]
-            .get("env")
-            .is_none_or(|v| v.as_table_like().is_some()),
-        "Codex MCP env must be a table"
-    );
-    if let Some(native) = harness_binary(harness) {
-        ensure!(
-            native.is_absolute() && native.is_file(),
-            "native harness binary must be an existing absolute path"
-        );
-        document["mcp_servers"]["agentmesh"]["env"]["AGENTMESH_CODEX_BINARY"] =
-            toml_edit::value(native.to_string_lossy().as_ref());
-    }
-    document["mcp_servers"]["agentmesh"]["env"]["AGENTMESH_CODEX_HOME"] =
-        toml_edit::value(config.parent().unwrap().to_string_lossy().as_ref());
-    ensure!(
-        document["mcp_servers"]["agentmesh"]
-            .get("tools")
-            .is_none_or(|v| v.as_table_like().is_some()),
-        "Codex MCP tools must be a table"
-    );
-    for tool in mailbox_tools() {
-        ensure!(
-            document["mcp_servers"]["agentmesh"]
-                .get("tools")
-                .and_then(|t| t.get(tool))
-                .is_none_or(|v| v.as_table_like().is_some()),
-            "Codex MCP tool settings must be a table"
-        );
-        if document["mcp_servers"]["agentmesh"]
-            .get("tools")
-            .and_then(|t| t.get(tool))
-            .and_then(|t| t.get("approval_mode"))
-            .is_none()
-        {
-            document["mcp_servers"]["agentmesh"]["tools"][tool]["approval_mode"] =
-                toml_edit::value("approve");
-        }
-    }
-    ensure!(
-        document
-            .get("hooks")
-            .is_none_or(|v| v.as_table_like().is_some()),
-        "Codex hooks must be a table"
-    );
-    if document.get("hooks").is_none() {
-        document["hooks"] = toml_edit::Item::Table(toml_edit::Table::new());
-    } else if let Some(inline) = document["hooks"].as_inline_table() {
-        document["hooks"] = toml_edit::Item::Table(inline.clone().into_table());
-    }
-    ensure!(
-        document
-            .get("features")
-            .is_none_or(|v| v.as_table_like().is_some()),
-        "Codex features must be a table"
-    );
-    ensure!(
-        document
-            .get("hooks")
-            .and_then(|h| h.get("state"))
-            .is_none_or(|v| v.as_table_like().is_some()),
-        "Codex hook state must be a table"
-    );
-    if document
-        .get("hooks")
-        .and_then(|h| h.get("SessionStart"))
-        .is_none()
-    {
-        document["hooks"]["SessionStart"] =
-            toml_edit::Item::ArrayOfTables(toml_edit::ArrayOfTables::new());
-    }
-    if let Some(values) = document["hooks"]["SessionStart"].as_array() {
-        let mut groups = toml_edit::ArrayOfTables::new();
-        for value in values.iter() {
-            groups.push(
-                value
-                    .as_inline_table()
-                    .context("Codex SessionStart entries must be tables")?
-                    .clone()
-                    .into_table(),
-            );
-        }
-        document["hooks"]["SessionStart"] = toml_edit::Item::ArrayOfTables(groups);
-    }
-    let groups = document["hooks"]["SessionStart"]
-        .as_array_of_tables_mut()
-        .context("Codex SessionStart hooks must be an array of tables")?;
-    let ours = "hooks = [{type = 'mcp_tool', server = 'agentmesh', tool = 'whoami', input = {}}]"
-        .parse::<toml_edit::DocumentMut>()?;
-    let index = groups.iter().position(|group| {
-        group.len() == 1
-            && group
-                .get("hooks")
-                .and_then(toml_edit::Item::as_array)
-                .is_some_and(|hooks| {
-                    hooks.len() == 1
-                        && hooks
-                            .get(0)
-                            .and_then(toml_edit::Value::as_inline_table)
-                            .is_some_and(|h| {
-                                h.len() == 4
-                                    && h.get("type").and_then(toml_edit::Value::as_str)
-                                        == Some("mcp_tool")
-                                    && h.get("server").and_then(toml_edit::Value::as_str)
-                                        == Some("agentmesh")
-                                    && h.get("tool").and_then(toml_edit::Value::as_str)
-                                        == Some("whoami")
-                                    && h.get("input")
-                                        .and_then(toml_edit::Value::as_inline_table)
-                                        .is_some_and(|i| i.is_empty())
-                            })
-                })
-    });
-    let index = index.unwrap_or_else(|| {
-        let index = groups.len();
-        groups.push(ours.as_table().clone());
-        index
-    });
-    let key = format!(
-        "{}:session_start:{index}:0",
-        resolved_path(config)?.display()
-    );
-    // Codex hashes normalized hook identity as canonical JSON, with the default timeout resolved.
-    // Only this installer-owned identity hook is admitted; unrelated hooks keep their trust state.
-    let identity = json!({"event_name":"session_start","hooks":[{"type":"mcp_tool","server":"agentmesh","tool":"whoami","input":{},"timeout":600}]});
-    let hash = format!("sha256:{}", crate::network::digest(&identity.to_string()));
-    ensure!(
-        document["hooks"]
-            .get("state")
-            .and_then(|s| s.get(&key))
-            .is_none_or(|v| v.as_table_like().is_some()),
-        "Codex hook state entry must be a table"
-    );
-    document["hooks"]["state"][&key]["trusted_hash"] = toml_edit::value(hash);
-    document["hooks"]["state"][&key]["enabled"] = toml_edit::value(true);
-    document["features"]["hooks"] = toml_edit::value(true);
-    Ok(document.to_string().into_bytes())
-}
-
-fn mailbox_tools() -> [&'static str; 7] {
-    [
-        "whoami",
-        "list_sessions",
-        "check_inbox",
-        "acknowledge_messages",
-        "send_message",
-        "list_groups",
-        "set_group",
-    ]
 }
 
 async fn wait_for_daemon_exit(dir: &Path) -> Result<()> {

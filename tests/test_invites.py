@@ -31,12 +31,12 @@ class InvitationNetwork(unittest.TestCase):
         wait_for(lambda: len(rpc(c['dir'],op='peers'))==3,timeout=25)
         sent=sender.tool('send_message',to=[receiver.session['address']],body='mesh without enrollment seed')
         self.assertEqual(wait_for(receiver.inbox)[0]['message']['id'],sent['id'])
-        # Joining through the CLI also installs all four harness entries in one operation.
+        # Joining through the CLI does not need to create agent configurations.
         e=self.start('E');invite=rpc(c['dir'],op='invite_create',ttl_seconds=600)['code']
         result=subprocess.run([str(BINARY),'--data-dir',str(e['dir']),'join','--config-root',str(self.root/'new-home')],input=invite+'\n',text=True,capture_output=True,timeout=25)
         self.assertEqual(result.returncode,0,result.stderr)
         self.assertTrue(json.loads(result.stdout)['joined'])
-        self.assertTrue((self.root/'new-home/.tcodex/config.toml').exists())
+        self.assertFalse((self.root/'new-home/.tcodex/config.toml').exists())
 
     def test_expired_tampered_and_wrong_network_invites_are_rejected(self):
         a,b,c=[self.start(name) for name in ['A','B','C']]

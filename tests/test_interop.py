@@ -3,7 +3,6 @@ import base64
 import hashlib
 import os
 from pathlib import Path
-import select
 import shlex
 import socket
 import sqlite3
@@ -45,58 +44,56 @@ def rpc(directory, **request):
     return response['result']
 
 
-class McpClient:
-    def __init__(self, directory, name, harness='generic', session=None, environment=None):
-        args = [str(BINARY), '--data-dir', str(directory), 'mcp', 'serve', '--name', name, '--harness', harness]
-        if session:
-            args += ['--session', session]
-        self.log = open(directory / f'{name}.log', 'a')
-        self.process = subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=self.log, env=environment)
-        self.sequence = 0
-        self.call('initialize', {'protocolVersion': '2025-11-25', 'capabilities': {}, 'clientInfo': {'name': 'interop-test', 'version': '1.0'}})
-        self.process.stdin.write(b'{"jsonrpc":"2.0","method":"notifications/initialized"}\n')
-        self.process.stdin.flush()
-        self.session = self.tool('whoami')['session']
+class DaemonClient:
+    """Local protocol fixture for transport, job and lease tests."""
+    def __init__(self, directory, name, harness='generic', session=None):
+        self.directory = directory
+        reg = rpc(directory, op='register', name=name, harness=harness, id=session)
+        self.session = reg['session']
+        self.lease = {'id': self.session['id'], 'execution': reg['execution']}
+        self.path = directory / f"session-{self.lease['id']}-{self.lease['execution']}.json"
+        self.path.write_text(json.dumps(reg))
+        self.path.chmod(0o600)
 
-    def call(self, method, params):
-        self.sequence += 1
-        identifier = self.sequence
-        self.process.stdin.write(json.dumps({'jsonrpc': '2.0', 'id': identifier, 'method': method, 'params': params}).encode() + b'\n')
-        self.process.stdin.flush()
-        deadline = time.monotonic() + 30
-        while time.monotonic() < deadline:
-            ready, _, _ = select.select([self.process.stdout], [], [], 1)
-            if ready:
-                line = self.process.stdout.readline()
-                if not line:
-                    raise AssertionError('MCP subprocess exited; inspect its log')
-                response = json.loads(line)
-                if response.get('id') == identifier:
-                    if 'error' in response:
-                        raise RuntimeError(response['error'])
-                    return response['result']
-        raise AssertionError('MCP request timed out')
-
-    def tool(self, tool_name, **arguments):
-        result = self.call('tools/call', {'name': tool_name, 'arguments': arguments})
-        text = '\n'.join(item.get('text', '') for item in result.get('content', []))
-        if result.get('isError'):
-            raise RuntimeError(text)
-        return json.loads(text)
+    def tool(self, method, **params):
+        def call(op, **args):
+            return rpc(self.directory, op=op, **args)
+        if method == 'send_message':
+            params.setdefault('to', [])
+            return call('send', **{'from': self.lease['id']}, execution=self.lease['execution'], **params)
+        if method == 'check_inbox':
+            params.setdefault('limit', 20)
+            return call('inbox', **self.lease, **params)
+        if method == 'acknowledge_messages':
+            return call('ack', **self.lease, **params)
+        if method == 'remote_workspaces':
+            return call('workspace_list', lease=self.lease, **params)
+        if method.startswith('remote_'):
+            node = params.pop('node')
+            action = method.removeprefix('remote_')
+            if action in ('list_files','execute','search'):
+                params.setdefault('path', '.')
+            if action == 'execute':
+                params.setdefault('timeout_seconds', 300)
+            if action == 'job':
+                params.setdefault('stdout_cursor', 0)
+                params.setdefault('stderr_cursor', 0)
+            return call('workspace_call', lease=self.lease, node=node,
+                        request={'action':action, **params})
+        return call({'list_sessions':'directory','set_group':'group_set',
+                     'list_groups':'groups'}[method], **params)
 
     def inbox(self):
         return self.tool('check_inbox')
 
     def close(self):
-        if self.process.poll() is None:
-            self.process.stdin.close()
-            try:
-                self.process.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                self.process.kill()
-                self.process.wait()
-        self.process.stdout.close()
-        self.log.close()
+        if not self.path.exists():
+            return
+        try:
+            rpc(self.directory, op='retire', **self.lease)
+        except OSError:
+            pass
+        self.path.unlink()
 
 
 class Interoperability(unittest.TestCase):
@@ -145,7 +142,7 @@ class Interoperability(unittest.TestCase):
             process.wait(timeout=10)
 
     def client(self, node, name, harness='generic', session=None):
-        client = McpClient(node['dir'], name, harness, session)
+        client = DaemonClient(node['dir'], name, harness, session)
         self.clients.append(client)
         return client
 
@@ -154,14 +151,12 @@ class Interoperability(unittest.TestCase):
             ticket = rpc(sender['dir'], op='ticket')['ticket']
             rpc(receiver['dir'], op='peer_add', ticket=ticket)
 
-    def test_iroh_mcp_direct_reply_groups_and_restart(self):
-        # REQ-001 through REQ-005: real independent daemons and MCP subprocesses.
+    def test_iroh_cli_direct_reply_groups_and_restart(self):
+        # REQ-001 through REQ-005: real independent daemons and local sessions.
         a, b = self.start('A'), self.start('B')
         alice = self.client(a, 'alice', 'claude')
         bob = self.client(b, 'bob', 'codex')
         carol = self.client(a, 'carol')
-        tools = alice.call('tools/list', {})['tools']
-        self.assertIn('send_message', {tool['name'] for tool in tools})
         rpc(a['dir'], op='peer_add', ticket=rpc(b['dir'], op='ticket')['ticket'])
         self.assertEqual(len(alice.tool('list_sessions')['unreachable']), 1)
         self.pair(a, b)
@@ -229,8 +224,10 @@ class Interoperability(unittest.TestCase):
         node = self.start('A')
         client = self.client(node, 'persistent')
         self.stop(node)
-        time.sleep(46)
+        with sqlite3.connect(node["dir"] / "mailbox.sqlite") as db:
+            db.execute("UPDATE sessions SET seen=1")
         self.start('A')
+        rpc(node["dir"], op="heartbeat", **client.lease)
         def usable():
             client.tool('check_inbox')
             return True
@@ -382,6 +379,7 @@ class Interoperability(unittest.TestCase):
         self.assertEqual(args[:4], ['queue', '--thread', thread, '--message'])
         self.assertIn(queued['id'], args[4])
         self.assertNotIn('codex payload', args[4])
+        self.assertEqual(codex.inbox()[0]['message']['id'], queued['id'])
         output.unlink()
         self.event_cli(node, 'subscribe', '--session', codex.session['id'], 'run.done')
         event = self.event_cli(node, 'publish', 'run.done', body='event payload in inbox')

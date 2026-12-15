@@ -82,7 +82,7 @@ class Bootstrap(unittest.TestCase):
     def track_joined(self, directory):
         self.joined.append(directory)
 
-    def test_join_configures_four_harnesses_and_controller_workspace(self):
+    def test_join_configures_controller_without_harness_files(self):
         issuer,code = self.issuer()
         directory,home = self.root/'joined',self.root/'new-home'
         result = self.join(directory,home,code)
@@ -91,7 +91,7 @@ class Bootstrap(unittest.TestCase):
         value = json.loads(result.stdout)
         self.assertEqual(value['workspace']['controller'],issuer['identity'])
         for file in ['.claude.json','.tclaude/.claude.json','.codex/config.toml','.tcodex/config.toml']:
-            self.assertTrue((home/file).exists())
+            self.assertFalse((home/file).exists())
         self.assertEqual((directory/'relay-token').stat().st_mode & 0o777,0o600)
         peer = rpc(directory,op='status')['node']
         controller = self.client(issuer,'controller')
@@ -109,7 +109,7 @@ class Bootstrap(unittest.TestCase):
         assets = self.root/'assets'; assets.mkdir()
         target = {'Linux':'linux','Darwin':'macos'}[platform.system()]
         arch = 'arm64' if platform.machine() in ['arm64','aarch64'] else 'x64'
-        name = f'agentmesh-v0.5.0-{target}-{arch}'
+        name = f'agentmesh-v0.8.1-{target}-{arch}'
         archive = assets/(name+'.tar.gz')
         with tarfile.open(archive,'w:gz') as output:
             output.add(BINARY,arcname=name+'/agentmesh')

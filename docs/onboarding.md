@@ -6,31 +6,29 @@ On a machine already connected to your private relay, create a private bootstrap
 agentmesh invite create --bootstrap --ttl-seconds 3600
 ```
 
-On the new machine:
+On the new machine, from this checkout with Rust installed, run
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/Lincyaw/agentmesh/v0.5.0/scripts/install.sh | sh -s -- --join
+cargo build --release --locked
+./target/release/agentmesh join
 ```
 
 Paste the returned `amb1_` code when prompted. For unattended installation, supply it
 through `AGENTMESH_INVITE_CODE` or `--code-file /private/path/invitation.txt`.
 The installer never accepts invitation secrets as process arguments.
 
-The command downloads a platform-specific binary, checks its SHA-256, and then:
+The join command performs these steps.
 
-1. Configures Claude Code, tclaude, Codex, and tcodex, preserving existing providers
-   and unrelated settings with private backups.
+1. Installs AgentMesh and cleans up managed legacy integration settings with private backups.
 2. Configures the private relay and its authentication token, forcing relay-only
    transport with public discovery and public DNS fallback disabled.
 3. Redeems the expiring, single-use invitation and establishes mutual membership.
 4. Publishes `~/agentmesh-workspace` as `workspace` and grants read, write and execute
    access to the **inviting machine**, so its sessions can connect immediately.
 5. Installs a user service where systemd or launchd is available. Containers without
-   a user service manager retain automatic daemon startup when MCP connects.
+   a user service manager retain automatic daemon startup when the CLI connects.
 
-Run any supported CLI normally afterward. Existing sessions need an MCP reconnect.
-The installer configures harness integrations; it does not install or authenticate
-the four model-provider CLIs themselves.
+Run `agentmesh whoami` inside each receiving session. Install and authenticate your model CLI separately.
 
 The inviter must remain online during redemption. Each new machine needs its own
 invitation. Repeating installation on the same admitted machine is safe while the
@@ -74,14 +72,4 @@ another machine.
 ## Supported platforms and prerequisites
 
 On headless Linux, a user service stays active after logout when user lingering is
-enabled; otherwise it follows the OS user-session lifecycle. MCP can restart it
-when a CLI connects.
-
-The installer supports Linux x64/ARM64 and macOS ARM64. It needs a POSIX shell,
-`curl`, `tar`, and `sha256sum` or `shasum`; no Rust or Python is required.
-Use `--no-service` for isolated environments. The installer writes the CLI into
-`~/.local/bin` and MCP configuration uses an absolute stable binary path.
-
-The installation endpoint is a GitHub release download, separate from the private
-iroh relay that carries agent traffic. A download checksum mismatch fails before
-Agentmesh is installed or any harness configuration is changed.
+enabled; otherwise it follows the OS user-session lifecycle. The AgentMesh CLI can restart a configured daemon on demand.

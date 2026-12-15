@@ -2,7 +2,7 @@
 # Download a pinned, checksummed binary; optional private bootstrap enrollment.
 set -eu
 umask 077
-version=${AGENTMESH_VERSION:-0.5.0}
+version=${AGENTMESH_VERSION:-0.8.1}
 join=0
 no_service=0
 code_file=
@@ -65,4 +65,4 @@ mkdir -p "$bin_dir"
 cp "$binary" "$bin_dir/.agentmesh-install.$$"
 chmod 755 "$bin_dir/.agentmesh-install.$$"
 mv -f "$bin_dir/.agentmesh-install.$$" "$bin_dir/agentmesh"
-printf 'Installed: %s/agentmesh\nLaunch claude, tclaude, codex or tcodex normally. Reconnect existing MCP sessions.\n' "$bin_dir" >&2
+printf 'Installed: %s/agentmesh\nRun agentmesh whoami inside each native session.\n' "$bin_dir" >&2

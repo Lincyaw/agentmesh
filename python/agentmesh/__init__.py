@@ -6,7 +6,6 @@ import json
 import math
 import os
 import socket
-import stat
 import sys
 from collections.abc import Mapping, Sequence
 from pathlib import Path
@@ -14,13 +13,14 @@ from time import monotonic
 from typing import Any
 from uuid import UUID
 
+from ._native import _credential, _registration
+
 __all__ = [
     "AgentMeshError", "DaemonRejected", "DaemonUnavailable", "OutcomeUnknown", "Client",
 ]
 
 _MAX_FRAME = 2 * 1024 * 1024
 _MAX_BODY = 64 * 1024
-_MAX_CREDENTIAL = 16 * 1024
 
 
 class AgentMeshError(RuntimeError):
@@ -61,26 +61,6 @@ def _body(text: str) -> str:
     return text
 
 
-def _credential(path: str | os.PathLike[str]) -> tuple[str, str]:
-    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-    with os.fdopen(fd, "rb") as file:
-        meta = os.fstat(file.fileno())
-        if not stat.S_ISREG(meta.st_mode) or meta.st_uid != os.geteuid() or meta.st_mode & 0o077:
-            raise ValueError("credential file must be a private regular file owned by this user")
-        raw = file.read(_MAX_CREDENTIAL + 1)
-    if len(raw) > _MAX_CREDENTIAL:
-        raise ValueError("credential file is too large")
-    try:
-        data = json.loads(raw)
-        session = data["session"]["id"]
-        execution = data["execution"]
-        UUID(session)
-        UUID(execution)
-    except (ValueError, TypeError, KeyError, AttributeError):
-        raise ValueError("invalid AgentMesh session credential") from None
-    return session, execution
-
-
 class Client:
     """Synchronous client for an already running local daemon (macOS/Linux)."""
 
@@ -97,38 +77,131 @@ class Client:
             body = _json(dict(body))
         return self._event("publish", topic=topic, body=_body(body))
 
-    def subscribe(self, session: str, topic: str) -> dict[str, Any]:
-        """Subscribe a local session UUID to an exact topic."""
-        return self._event("subscribe", session=session, topic=topic)
+    def _current(self) -> tuple[dict[str, Any], dict[str, str]]:
+        try:
+            request = _registration(self.data_dir)
+        except FileNotFoundError as exc:
+            raise DaemonUnavailable(f"missing AgentMesh data directory at {self.data_dir}") from exc
+        session = self._request(request)
+        return session, request["lease"]
 
-    def unsubscribe(self, session: str, topic: str) -> dict[str, Any]:
-        """Stop future delivery for a topic without deleting old messages."""
-        return self._event("unsubscribe", session=session, topic=topic)
+    def whoami(self) -> dict[str, Any]:
+        """Register this native session and return its public identity."""
+        return self._current()[0]
 
-    def list_subscriptions(self, session: str) -> list[str]:
-        """Return the exact topics registered for a local session UUID."""
-        return self._event("list", session=session)["topics"]
+    def inspect(self, session: str | None = None) -> dict[str, Any]:
+        """Return the daemon's local delivery report, including pending counts."""
+        return self._request({"op": "inspect", "session": session})
+
+    def sessions(self) -> list[dict[str, Any]]:
+        """List configured local delivery routes, most recently active first."""
+        return [
+            {"id": row["session"], "entry": row["harness"], "paused": row["paused"]}
+            for row in self.inspect()["sessions"] if row["online"] and row["attached"]
+        ]
+
+    def disconnect(self) -> dict[str, Any]:
+        """Disable delivery until the next command using this native session."""
+        _, lease = self._current()
+        return self._request({"op": "retire", **lease})
+
+    def _session_id(self, session: str | None) -> str:
+        return self.whoami()["id"] if session is None else session
+
+    def _subscription(self, action: str, first: str | None, topic: str | None,
+                      session: str | None) -> dict[str, Any]:
+        # Keep subscribe(session, topic) and add subscribe(topic) inside a session.
+        if first is not None:
+            if topic is None:
+                topic = first
+            elif session is None:
+                session = first
+            else:
+                raise TypeError("session supplied twice")
+        if not topic:
+            raise ValueError("a topic is required")
+        return self._event(action, session=self._session_id(session), topic=topic)
+
+    def subscribe(
+        self, session_or_topic: str | None = None, topic: str | None = None, *, session: str | None = None,
+    ) -> dict[str, Any]:
+        """Subscribe the current session with subscribe(topic), or use subscribe(session, topic)."""
+        return self._subscription("subscribe", session_or_topic, topic, session)
+
+    def unsubscribe(
+        self, session_or_topic: str | None = None, topic: str | None = None, *, session: str | None = None,
+    ) -> dict[str, Any]:
+        """Stop future delivery of a topic. Existing messages remain available."""
+        return self._subscription("unsubscribe", session_or_topic, topic, session)
+
+    def subscriptions(self, session: str | None = None) -> dict[str, Any]:
+        """Return topics and their subscription IDs for the given or current session."""
+        return self._event("list", session=self._session_id(session))
+
+    def list_subscriptions(self, session: str | None = None) -> list[str]:
+        """Return only the subscribed topic names."""
+        return self.subscriptions(session)["topics"]
 
     def send(
-        self, *, credential_file: str | os.PathLike[str], body: str,
-        to: str | Sequence[str] | None = None, group: str | None = None,
+        self, to: str | Sequence[str] | None = None, body: str = "", *,
+        credential_file: str | os.PathLike[str] | None = None, group: str | None = None,
         conversation: str | None = None, reply_to: str | None = None,
     ) -> dict[str, Any]:
-        """Queue direct mail as an existing live session, not as the event publisher."""
+        """Queue text for local session IDs, remote node/session addresses, or a group."""
         recipients = [to] if isinstance(to, str) else list(to or ())
         if bool(recipients) == (group is not None) or group == "":
             raise ValueError("provide either recipient addresses (to) or one group")
         body = _body(body)
-        sender, execution = _credential(credential_file)
+        local = [i for i, dest in enumerate(recipients) if "/" not in dest]
+        for i in local:
+            recipients[i] = str(UUID(recipients[i]))
+        if credential_file is None:
+            session, lease = self._current()
+            sender, execution = lease["id"], lease["execution"]
+            node = session["address"].split("/", 1)[0]
+        else:
+            sender, execution = _credential(credential_file)
+            node = self._request({"op": "status"})["node"] if local else None
+        for i in local:
+            recipients[i] = f"{node}/{recipients[i]}"
         return self._request({
             "op": "send", "from": sender, "execution": execution, "to": recipients,
             "group": group, "body": body, "conversation": conversation, "reply_to": reply_to,
         })
 
+    def inbox(
+        self, *, topic: str | None = None, subscription_id: str | None = None, limit: int = 20,
+    ) -> list[dict[str, Any]]:
+        """Read up to 100 pending items. Use ack after processing each page."""
+        if type(limit) is not int or not 1 <= limit <= 100:
+            raise ValueError("limit must be an integer from 1 to 100")
+        _, lease = self._current()
+        return self._exchange({"op": "inbox", **lease, "topic": topic,
+                               "subscription_id": subscription_id, "limit": limit}, list)
+
+    def reply(self, message_id: str, body: str) -> dict[str, Any]:
+        """Reply to a received direct message in its original conversation."""
+        message, text = str(UUID(message_id)), _body(body)
+        _, lease = self._current()
+        return self._request({"op": "reply", "lease": lease, "message": message, "body": text})
+
+    def ack(self, message_id: str | Sequence[str], *more: str) -> dict[str, Any]:
+        """Confirm one ID, multiple positional IDs or a sequence of up to 100 IDs."""
+        ids = [message_id] if isinstance(message_id, str) else list(message_id)
+        ids.extend(more)
+        if not 1 <= len(ids) <= 100:
+            raise ValueError("provide 1 to 100 message IDs")
+        messages = [str(UUID(mid)) for mid in ids]
+        _, lease = self._current()
+        return self._request({"op": "ack", **lease, "messages": messages})
+
     def _event(self, action: str, **fields: Any) -> dict[str, Any]:
         return self._request({"op": "event", "command": {"action": action, **fields}})
 
     def _request(self, request: dict[str, Any]) -> dict[str, Any]:
+        return self._exchange(request, dict)
+
+    def _exchange(self, request: dict[str, Any], expected: type) -> Any:
         frame = _json(request).encode("utf-8") + b"\n"
         if len(frame) > _MAX_FRAME:
             raise ValueError("AgentMesh request frame is too large")
@@ -177,6 +250,6 @@ class Client:
                 if reply.get("error_code") == "outcome_unknown" or error == "request timed out":
                     raise OutcomeUnknown(f"{error or 'AgentMesh outcome unknown'}; check before retrying")
                 raise DaemonRejected(error or "AgentMesh daemon rejected the request")
-            if reply.get("ok") is True and isinstance(reply.get("result"), dict):
+            if reply.get("ok") is True and isinstance(reply.get("result"), expected):
                 return reply["result"]
         raise OutcomeUnknown("invalid AgentMesh receipt; check before retrying")

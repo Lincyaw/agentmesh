@@ -1,4 +1,4 @@
-"""Real iroh nodes + MCP processes: remote workspaces, durable jobs, and access boundaries."""
+"""Real iroh nodes + daemon clients: remote workspaces, durable jobs, and access boundaries."""
 import json
 import os
 import socket
@@ -82,8 +82,6 @@ class RemoteWorkspaces(unittest.TestCase):
         a, b, root, agent = self.prepare(write=True)
         for harness in ['claude', 'tclaude', 'codex', 'tcodex']:
             client = self.client(a, harness, harness)
-            tools = {t['name'] for t in client.call('tools/list', {})['tools']}
-            self.assertIn('remote_execute', tools)
             data = client.tool('remote_read_file', node='server', workspace='project', path='hello.txt')
             self.assertEqual(data['content'], 'hello remote world\n')
         listing = agent.tool('remote_list_files', node='server', workspace='project')
@@ -238,7 +236,7 @@ class RemoteWorkspaces(unittest.TestCase):
         self.assertTrue(any(m['name'] == 'server' for m in listed))
         job = cli('remote', 'execute', '--node', 'server', '--workspace', 'project', '--command', 'pwd', '--request-id', 'cli-command')
         self.assertEqual(self.result(agent, job)['stdout']['text'].strip(), str(root))
-        # Every remote MCP request includes the execution lease; stale bridges fail closed.
+        # Every session request includes the execution lease; retired sessions fail closed.
         files = list(a['dir'].glob(f'session-{agent.session["id"]}-*.json'))
         registration = json.loads(files[0].read_text())
         rpc(a['dir'], op='retire', id=agent.session['id'], execution=registration['execution'])

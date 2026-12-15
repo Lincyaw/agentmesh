@@ -4,7 +4,7 @@ Agentmesh lets a local Claude Code or Codex session operate a workspace on anoth
 enrolled machine. The remote machine runs Agentmesh, without a model or harness.
 Tools travel through the existing authenticated iroh connection. Configure your own
 relay for networks that require one; public relays and public node discovery are disabled. Native harness
-file and shell tools still operate locally; use the `remote_*` MCP tools for remote work.
+file and shell tools still operate locally; use `agentmesh remote` for remote work.
 
 ## Publish and authorize
 
@@ -36,28 +36,7 @@ Unix account or container when a process must be isolated from the rest of the h
 
 ## Use from an agent
 
-Run `agentmesh setup` with the new binary and reconnect existing MCP sessions.
-The same tools are available to `claude`, `tclaude`, `codex`, and `tcodex`.
-Setup continues to grant automatic use only to the seven communication tools;
-new remote tools retain the harness's normal approval policy.
-
-Ask your agent to discover the remote workspaces, inspect files, and run a command.
-The MCP tool descriptions explain arguments and limits. Requests identify a machine
-and workspace explicitly, so local and remote operations can coexist in one session.
-
-| MCP tool | Operation |
-| --- | --- |
-| `remote_workspaces` | Discover authorized workspaces on one or all machines. |
-| `remote_list_files` | List a workspace directory. |
-| `remote_read_file` | Read text and its SHA-256. |
-| `remote_write_file` | Create or replace text using the previous hash. |
-| `remote_search` | Search for literal text. |
-| `remote_execute` | Submit a shell command with a stable request ID. |
-| `remote_job` | Read status and output from byte cursors. |
-| `remote_jobs` | List this machine's jobs in a workspace. |
-| `remote_cancel_job` | Cancel a job owned by this machine. |
-
-The CLI exposes the same operations, with JSON on stdout:
+Run `agentmesh remote --help` for options. Commands print JSON to stdout.
 
 ```sh
 agentmesh remote list
@@ -109,5 +88,5 @@ Use explicit shell initialization for project environments such as Conda.
 Workspace permissions, request identities, commands, completion status and job metadata
 are stored privately on the executor. Treat captured output as potentially sensitive.
 
-This release provides MCP tools, not native Codex exec-server remapping, interactive
+The CLI does not provide native Codex exec-server remapping, interactive
 PTYs, port forwarding, or cross-machine credential synchronization.

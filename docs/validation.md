@@ -1,4 +1,6 @@
-# Validation record
+# Historical validation record
+
+These results predate the CLI migration in 0.8.0. See the [current instructions](../README.md) for usage.
 
 Validated on 20 November 2026 with macOS arm64, Rust, iroh 1.5.0, rmcp 3.11.0, SQLite, and Tokio.
 

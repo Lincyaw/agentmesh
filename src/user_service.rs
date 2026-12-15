@@ -1,4 +1,4 @@
-//! Optional OS user services. Containers without a service manager retain MCP lazy startup.
+//! Optional OS user services. Containers without a service manager retain CLI lazy startup.
 use crate::{local, protocol::Request, setup};
 use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
@@ -167,7 +167,7 @@ pub async fn install(dir: &Path, home: &Path, profile: &Value) -> Result<Value> 
         }
     }
     Ok(
-        json!({"enabled":false,"reason":"user service manager unavailable; MCP starts the daemon automatically"}),
+        json!({"enabled":false,"reason":"user service manager unavailable; the CLI starts the daemon automatically"}),
     )
 }
 

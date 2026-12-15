@@ -20,8 +20,10 @@ class CliContract(unittest.TestCase):
                 self.assertNotEqual(result.returncode,0)
                 self.assertNotIn(secret,result.stdout+result.stderr)
     def test_all_help_paths_complete_without_starting_a_daemon(self):
-        commands = [[], ['invite'], ['invite', 'create'], ['join'], ['setup'], ['daemon'], ['daemon', 'run'], ['daemon', 'stop'], ['peer'], ['peer', 'ticket'], ['peer', 'add'], ['peer', 'list'], ['session'], ['session', 'list'], ['session', 'attach'], ['mcp'], ['mcp', 'serve'], ['message'], ['message', 'send'], ['message', 'inbox'], ['message', 'ack'], ['message', 'deliveries'], ['group'], ['group', 'set'], ['group', 'list'], ['config'], ['status'], ['relay'], ['relay', 'check']]
-        commands += [['event']] + [['event', action] for action in ['subscribe', 'unsubscribe', 'list', 'publish']]
+        commands = [[], ['invite'], ['invite', 'create'], ['join'], ['setup'], ['daemon'], ['daemon', 'run'], ['daemon', 'stop'], ['peer'], ['peer', 'ticket'], ['peer', 'add'], ['peer', 'list'], ['session'], ['session', 'list'], ['message'], ['message', 'send'], ['message', 'inbox'], ['message', 'ack'], ['message', 'deliveries'], ['group'], ['group', 'set'], ['group', 'list'], ['status'], ['relay'], ['relay', 'check']]
+        commands += [[name] for name in ('whoami','send','inbox','reply','ack','subscribe','unsubscribe','subscriptions','disconnect')]
+        commands += [['event']] + [['event', action] for action in ['subscribe', 'unsubscribe', 'list', 'publish', 'move']]
+        commands += [['session', action] for action in ['inspect', 'pause', 'resume']]
         commands += [['workspace'], ['remote']]
         commands += [['workspace', action] for action in ['add', 'list', 'grant', 'revoke', 'remove', 'prune']]
         commands += [['remote', action] for action in ['list', 'files', 'read', 'write', 'search', 'execute', 'job', 'jobs', 'cancel']]
@@ -32,14 +34,23 @@ class CliContract(unittest.TestCase):
                     result = subprocess.run([str(BINARY), '--data-dir', str(directory), *command, '--help'], capture_output=True, text=True, timeout=5)
                     self.assertEqual(result.returncode, 0, result.stderr)
                     self.assertIn('Usage:', result.stdout)
+                    examples = {
+                        (): 'agentmesh session inspect',
+                        ('event',): 'agentmesh event subscribe build.done',
+                        ('session',): 'agentmesh session inspect UUID',
+                        ('message',): 'agentmesh message ack',
+                        ('message', 'inbox'): '--subscription-id',
+                    }
+                    if tuple(command) in examples:
+                        self.assertIn(examples[tuple(command)], result.stdout)
             self.assertFalse(directory.exists())
 
     def test_configuration_is_readonly_and_errors_stay_on_stderr(self):
         with tempfile.TemporaryDirectory(prefix='am-cli-', dir='/tmp') as root:
             directory = Path(root) / 'uncreated'
-            result = subprocess.run([str(BINARY), '--data-dir', str(directory), 'config', '--harness', 'claude'], capture_output=True, text=True, timeout=5)
-            self.assertEqual(result.returncode, 0)
-            self.assertEqual(json.loads(result.stdout)['mcpServers']['agentmesh']['command'], str(BINARY.resolve()))
+            for command in ['mcp','config']:
+                result = subprocess.run([str(BINARY), '--data-dir', str(directory), command], capture_output=True, timeout=5)
+                self.assertEqual(result.returncode, 2)
             self.assertFalse(directory.exists())
             error = subprocess.run([str(BINARY), '--data-dir', str(directory), 'status'], capture_output=True, text=True, timeout=5)
             self.assertNotEqual(error.returncode, 0)

@@ -264,7 +264,6 @@ pub async fn join(
     .await?;
     result["workspace"] = json!({"name":"workspace","root":workspace,"controller":controller});
     result["service"] = installed_service;
-    result["next"] =
-        json!("Launch claude, tclaude, codex or tcodex normally; reconnect existing MCP sessions.");
+    result["next"] = json!("Run agentmesh whoami inside each native session.");
     Ok(result)
 }

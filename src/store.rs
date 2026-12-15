@@ -1,4 +1,6 @@
 use crate::protocol::*;
+mod mailbox;
+mod native;
 use anyhow::{Context, Result, ensure};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
@@ -50,10 +52,8 @@ impl Store {
         conn.execute_batch("CREATE TABLE IF NOT EXISTS network_config(id INTEGER PRIMARY KEY CHECK(id=1),key TEXT NOT NULL);
           CREATE TABLE IF NOT EXISTS network_members(id TEXT PRIMARY KEY,ticket TEXT NOT NULL);
           CREATE TABLE IF NOT EXISTS invitations(digest TEXT PRIMARY KEY,expires INTEGER NOT NULL,claimed_by TEXT);")?;
-        conn.execute(
-            "UPDATE inbox SET native='uncertain' WHERE native='dispatching'",
-            [],
-        )?;
+        mailbox::initialize(&conn)?;
+        native::initialize(&conn, &node)?;
         Ok(Self { conn, node })
     }
     pub fn add_peer(&mut self, ticket: Ticket) -> Result<()> {
@@ -240,6 +240,14 @@ impl Store {
         );
         let id = id.unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
         uuid::Uuid::parse_str(&id)?;
+        ensure!(
+            !self.conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM native_sessions WHERE id=?)",
+                [&id],
+                |r| r.get::<_, bool>(0)
+            )?,
+            "native session ID reserved"
+        );
         let live = self
             .conn
             .query_row("SELECT seen FROM sessions WHERE id=?", [&id], |r| {
@@ -268,14 +276,14 @@ impl Store {
         let valid = self
             .conn
             .query_row(
-                "SELECT 1 FROM sessions WHERE id=? AND execution=? AND seen>?",
+                "SELECT 1 FROM routes WHERE id=? AND execution=? AND (persistent OR seen>?)",
                 params![id, execution, now() - LEASE_MS],
                 |_| Ok(()),
             )
             .optional()?;
         ensure!(
             valid.is_some(),
-            "session execution expired or replaced; reconnect MCP"
+            "session execution expired or replaced; reconnect your session"
         );
         Ok(())
     }
@@ -286,7 +294,7 @@ impl Store {
         )?;
         ensure!(
             changed == 1,
-            "session execution retired or replaced; reconnect MCP"
+            "session execution retired or replaced; reconnect your session"
         );
         Ok(())
     }
@@ -298,15 +306,15 @@ impl Store {
         Ok(())
     }
     pub fn attach(&mut self, id: &str, target: WakeTarget) -> Result<()> {
-        let n = self.conn.execute(
-            "UPDATE sessions SET wake=? WHERE id=? AND seen>?",
-            params![serde_json::to_string(&target)?, id, now() - LEASE_MS],
-        )?;
-        ensure!(n == 1, "no live session with that ID");
-        self.conn.execute(
-            "UPDATE inbox SET native=NULL WHERE recipient=? AND native='unavailable'",
-            [id],
-        )?;
+        ensure!(
+            !self.conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM native_sessions WHERE id=?)",
+                [id],
+                |r| r.get::<_, bool>(0)
+            )?,
+            "native sessions manage their own route"
+        );
+        self.bind(id, target)?;
         Ok(())
     }
     pub fn directory(&self, after: Option<String>) -> Result<DirectoryPage> {
@@ -314,7 +322,7 @@ impl Store {
             uuid::Uuid::parse_str(cursor)?;
         }
         let mut stmt = self.conn.prepare(
-            "SELECT id,name,harness,seen,wake IS NOT NULL FROM sessions WHERE id>? ORDER BY id LIMIT 201",
+            "SELECT id,name,harness,seen,wake IS NOT NULL,persistent FROM routes WHERE id>? ORDER BY id LIMIT 201",
         )?;
         let mut sessions: Vec<Session> = stmt
             .query_map([after.unwrap_or_default()], |r| {
@@ -324,7 +332,7 @@ impl Store {
                     address: format!("{}/{}", self.node, id),
                     name: r.get(1)?,
                     harness: r.get(2)?,
-                    online: r.get::<_, i64>(3)? > now() - LEASE_MS,
+                    online: r.get::<_, bool>(5)? || r.get::<_, i64>(3)? > now() - LEASE_MS,
                     wake: r.get(4)?,
                 })
             })?
@@ -400,6 +408,21 @@ impl Store {
     }
     pub fn event(&mut self, command: LocalEvent) -> Result<Value> {
         match command {
+            LocalEvent::Move { from, to, topic } => {
+                validate_topic(&topic)?;
+                self.validate_recipient(&format!("{}/{}", self.node, to))?;
+                ensure!(from != to, "choose a different destination");
+                let tx = self.conn.transaction()?;
+                let count: i64 = tx.query_row(
+                    "SELECT COUNT(*) FROM event_subscriptions WHERE session=?",
+                    [&to],
+                    |r| r.get(0),
+                )?;
+                ensure!(count < 128, "at most 128 topics per session");
+                ensure!(tx.execute("UPDATE OR IGNORE event_subscriptions SET session=? WHERE session=? AND topic=?",params![to,from,topic])? == 1, "source subscription missing or destination already subscribed");
+                tx.commit()?;
+                Ok(json!({"from":from,"to":to,"topic":topic,"changed":true}))
+            }
             LocalEvent::Subscribe { session, topic } => {
                 self.validate_recipient(&format!("{}/{}", self.node, session))?;
                 validate_topic(&topic)?;
@@ -422,11 +445,18 @@ impl Store {
                     ensure!(topics < 128, "at most 128 topics per session");
                     ensure!(subscribers < 256, "at most 256 subscribers per topic");
                     self.conn.execute(
-                        "INSERT INTO event_subscriptions(session,topic) VALUES(?,?)",
+                        "INSERT INTO event_subscriptions(session,topic,subscription_id) VALUES(?,?,lower(hex(randomblob(16))))",
                         params![session, topic],
                     )?;
                 }
-                Ok(json!({"session":session,"topic":topic,"changed":!existing}))
+                let subscription_id: String = self.conn.query_row(
+                    "SELECT subscription_id FROM event_subscriptions WHERE session=? AND topic=?",
+                    params![session, topic],
+                    |r| r.get(0),
+                )?;
+                Ok(
+                    json!({"session":session,"topic":topic,"changed":!existing,"subscription_id":subscription_id}),
+                )
             }
             LocalEvent::Unsubscribe { session, topic } => {
                 self.validate_recipient(&format!("{}/{}", self.node, session))?;
@@ -442,11 +472,14 @@ impl Store {
                 let topics = self
                     .conn
                     .prepare(
-                        "SELECT topic FROM event_subscriptions WHERE session=? ORDER BY topic",
+                        "SELECT topic,subscription_id FROM event_subscriptions WHERE session=? ORDER BY topic",
                     )?
-                    .query_map([&session], |r| r.get::<_, String>(0))?
+                    .query_map([&session], |r| Ok((r.get::<_, String>(0)?,r.get::<_,String>(1)?)))?
                     .collect::<rusqlite::Result<Vec<_>>>()?;
-                Ok(json!({"session":session,"topics":topics}))
+                let ids: std::collections::BTreeMap<_, _> = topics.iter().cloned().collect();
+                Ok(
+                    json!({"session":session,"topics":ids.keys().collect::<Vec<_>>(),"subscription_ids":ids}),
+                )
             }
             LocalEvent::Publish { topic, body } => {
                 validate_topic(&topic)?;
@@ -458,12 +491,12 @@ impl Store {
                 let tx = self.conn.transaction()?;
                 let sessions = tx
                     .prepare(
-                        "SELECT session FROM event_subscriptions WHERE topic=? ORDER BY session",
+                        "SELECT session,subscription_id FROM event_subscriptions WHERE topic=? ORDER BY session",
                     )?
-                    .query_map([&topic], |r| r.get::<_, String>(0))?
+                    .query_map([&topic], |r| Ok((r.get::<_, String>(0)?,r.get::<_,String>(1)?)))?
                     .collect::<rusqlite::Result<Vec<_>>>()?;
                 let mut recipients = Vec::with_capacity(sessions.len());
-                for session in sessions {
+                for (session, subscription_id) in sessions {
                     let to = format!("{}/{}", self.node, session);
                     let msg = Message {
                         id: id.clone(),
@@ -477,13 +510,13 @@ impl Store {
                     // A local inbox commit is durable and is picked up by the same
                     // acknowledgement and native reminder paths as other mail.
                     tx.execute(
-                        "INSERT INTO inbox(sender,id,recipient,body,received) VALUES(?,?,?,?,?)",
+                        "INSERT INTO inbox(sender,id,recipient,body,received,subscription_id) VALUES(?,?,?,?,?,?)",
                         params![
                             self.node,
                             id,
                             session,
                             serde_json::to_string(&msg)?,
-                            sent_at
+                            sent_at,subscription_id
                         ],
                     )?;
                     recipients.push(to);
@@ -551,9 +584,21 @@ impl Store {
                 reply_to: reply_to.clone(),
                 sent_at: now(),
             };
+            // Local recipients do not need to wait for a slow remote delivery batch.
+            let content = serde_json::to_string(&msg)?;
+            let (node, recipient) = split_address(target)?;
+            let status = if node == self.node {
+                tx.execute(
+                    "INSERT INTO inbox(sender,id,recipient,body,received) VALUES(?,?,?,?,?)",
+                    params![node, id, recipient, content, msg.sent_at],
+                )?;
+                "delivered"
+            } else {
+                "pending"
+            };
             tx.execute(
-                "INSERT INTO outbox(id,recipient,body) VALUES(?,?,?)",
-                params![id, target, serde_json::to_string(&msg)?],
+                "INSERT INTO outbox(id,recipient,body,status) VALUES(?,?,?,?)",
+                params![id, target, content, status],
             )?;
         }
         tx.commit()?;
@@ -613,19 +658,52 @@ impl Store {
         }
         Ok(())
     }
-    pub fn inbox(&self, id: &str, execution: &str, limit: usize) -> Result<Value> {
+    #[cfg(test)]
+    fn inbox(&self, id: &str, execution: &str, limit: usize) -> Result<Value> {
+        self.filtered_inbox(id, execution, limit, None, None)
+    }
+    pub fn filtered_inbox(
+        &self,
+        id: &str,
+        execution: &str,
+        limit: usize,
+        topic: Option<String>,
+        subscription_id: Option<String>,
+    ) -> Result<Value> {
         self.authorize(id, execution)?;
         ensure!((1..=100).contains(&limit), "limit must be 1..=100");
-        let mut stmt=self.conn.prepare("SELECT body,native FROM inbox WHERE recipient=? AND ack=0 ORDER BY received,rowid LIMIT ?")?;
+        if let Some(t) = &topic {
+            validate_topic(t)?;
+        }
+        let mut stmt=self.conn.prepare("SELECT body,native,subscription_id FROM inbox WHERE recipient=?1 AND ack=0 AND (?5 IS NULL OR subscription_id=?5) AND
+            (?2 IS NULL OR (json_extract(body,'$.from')=?3 AND json_extract(body,'$.conversation')='event:'||?2))
+            ORDER BY received,rowid LIMIT ?4")?;
         let rows = stmt
-            .query_map(params![id, limit as i64], |r| {
-                Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?))
-            })?
+            .query_map(
+                params![
+                    id,
+                    topic,
+                    format!("local-event:{}", self.node),
+                    limit as i64,
+                    subscription_id
+                ],
+                |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, Option<String>>(1)?,
+                        r.get::<_, Option<String>>(2)?,
+                    ))
+                },
+            )?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         let mut messages = Vec::new();
         let mut bytes = 0;
-        for (body, wake) in rows {
-            let item = json!({"message":serde_json::from_str::<Value>(&body)?,"wake_outcome":wake});
+        for (body, wake, subscription) in rows {
+            let mut item =
+                json!({"message":serde_json::from_str::<Value>(&body)?,"wake_outcome":wake});
+            if let Some(key) = subscription {
+                item["subscription_id"] = json!(key);
+            }
             let size = serde_json::to_vec(&item)?.len() + 1;
             if bytes + size > MAX_FRAME / 2 {
                 break;
@@ -633,20 +711,35 @@ impl Store {
             bytes += size;
             messages.push(item);
         }
+        drop(stmt);
+        let ids = serde_json::to_string(
+            &messages
+                .iter()
+                .map(|item| &item["message"]["id"])
+                .collect::<Vec<_>>(),
+        )?;
+        let tx = self.conn.unchecked_transaction()?;
+        mailbox::consume_reminder(&tx, id, &ids)?;
+        tx.execute(
+            "UPDATE inbox SET last_read=? WHERE recipient=? AND ack=0 AND id IN (SELECT value FROM json_each(?))",
+            params![now(),id,ids],
+        )?;
+        tx.commit()?;
         Ok(Value::Array(messages))
     }
     pub fn ack(&mut self, id: &str, execution: &str, messages: Vec<String>) -> Result<usize> {
         self.authorize(id, execution)?;
         ensure!(messages.len() <= 100, "at most 100 acknowledgements");
-        let tx = self.conn.transaction()?;
-        let mut changed = 0;
-        for message in messages {
-            uuid::Uuid::parse_str(&message)?;
-            changed += tx.execute(
-                "UPDATE inbox SET ack=1 WHERE recipient=? AND id=? AND ack=0",
-                params![id, message],
-            )?;
+        for message in &messages {
+            uuid::Uuid::parse_str(message)?;
         }
+        let ids = serde_json::to_string(&messages)?;
+        let tx = self.conn.transaction()?;
+        mailbox::consume_reminder(&tx, id, &ids)?;
+        let changed = tx.execute(
+            "UPDATE inbox SET ack=1 WHERE recipient=? AND ack=0 AND id IN (SELECT value FROM json_each(?))",
+            params![id,ids],
+        )?;
         tx.commit()?;
         Ok(changed)
     }
@@ -655,45 +748,6 @@ impl Store {
             "SELECT id,recipient,status,attempts,error FROM outbox ORDER BY rowid DESC LIMIT 100",
         )?;
         Ok(Value::Array(stmt.query_map([],|r|Ok(json!({"id":r.get::<_,String>(0)?,"recipient":r.get::<_,String>(1)?,"status":r.get::<_,String>(2)?,"attempts":r.get::<_,i64>(3)?,"error":r.get::<_,Option<String>>(4)?})))?.collect::<rusqlite::Result<_>>()?))
-    }
-    pub fn claim_wake(&mut self) -> Result<Vec<(String, WakeTarget, Vec<String>)>> {
-        let mut stmt=self.conn.prepare("SELECT DISTINCT s.id,s.wake FROM sessions s JOIN inbox i ON s.id=i.recipient WHERE s.seen>? AND s.wake IS NOT NULL AND i.ack=0 AND i.native IS NULL LIMIT 16")?;
-        let sessions = stmt
-            .query_map([now() - LEASE_MS], |r| {
-                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        drop(stmt);
-        let mut batches = vec![];
-        for (id, target) in sessions {
-            let tx = self.conn.transaction()?;
-            let ids = tx
-                .prepare(
-                    "SELECT id FROM inbox WHERE recipient=? AND ack=0 AND native IS NULL LIMIT 32",
-                )?
-                .query_map([&id], |r| r.get::<_, String>(0))?
-                .collect::<rusqlite::Result<Vec<_>>>()?;
-            for msg in &ids {
-                tx.execute(
-                    "UPDATE inbox SET native='dispatching' WHERE recipient=? AND id=?",
-                    params![id, msg],
-                )?;
-            }
-            tx.commit()?;
-            batches.push((id, serde_json::from_str(&target)?, ids));
-        }
-        Ok(batches)
-    }
-    pub fn finish_wake(&mut self, id: &str, messages: &[String], outcome: &str) -> Result<()> {
-        let tx = self.conn.transaction()?;
-        for message in messages {
-            tx.execute(
-                "UPDATE inbox SET native=? WHERE recipient=? AND id=? AND native='dispatching'",
-                params![outcome, id, message],
-            )?;
-        }
-        tx.commit()?;
-        Ok(())
     }
 }
 
@@ -721,6 +775,231 @@ mod tests {
             iroh::SecretKey::generate().public().to_string(),
         )
         .unwrap()
+    }
+
+    #[test]
+    fn one_reminder_per_session_until_read() -> Result<()> {
+        let mut db = database();
+        let reg = db.register(None, "mail".into(), "codex".into())?;
+        let id = &reg.session.id;
+        db.attach(
+            id,
+            WakeTarget::Codex {
+                binary: "/test".into(),
+                thread: id.clone(),
+                home: None,
+            },
+        )?;
+        db.event(LocalEvent::Subscribe {
+            session: id.clone(),
+            topic: "build".into(),
+        })?;
+        let publish = || LocalEvent::Publish {
+            topic: "build".into(),
+            body: "ok".into(),
+        };
+        let advance = |db: &Store| -> Result<()> {
+            db.conn.execute_batch(
+                "UPDATE reminders SET last_attempt=0; UPDATE inbox SET retry_at=0;",
+            )?;
+            Ok(())
+        };
+        for _ in 0..50 {
+            db.event(publish())?;
+        }
+        let first = db.claim_wake(8)?.remove(0);
+        assert_eq!(first.total, 50);
+        db.event(publish())?;
+        db.finish_wake(id, &first.message, "submitted")?;
+        advance(&db)?;
+        db.event(publish())?;
+        mailbox::initialize(&db.conn)?;
+        assert!(db.claim_wake(8)?.is_empty());
+        let report = db.inspect(Some(id.clone()))?;
+        assert_eq!(report["sessions"][0]["awaiting_read"], true);
+        assert_eq!(report["sessions"][0]["pending"], 52);
+        assert!(report["sessions"][0]["next_eligible_ms"].is_null());
+        assert_eq!(
+            db.filtered_inbox(id, &reg.execution, 20, Some("other".into()), None)?,
+            json!([])
+        );
+        db.event(publish())?;
+        assert!(db.claim_wake(8)?.is_empty());
+        assert_eq!(
+            db.inbox(id, &reg.execution, 20)?.as_array().unwrap().len(),
+            20
+        );
+        assert!(db.claim_wake(8)?.is_empty());
+        let next = db.event(publish())?;
+        let second = db.claim_wake(8)?.remove(0);
+        assert_eq!(second.total, 1);
+        assert_eq!(second.message, next["id"]);
+        // Re-reading old pages must not release a newer outstanding reminder.
+        db.inbox(id, &reg.execution, 20)?;
+        db.event(publish())?;
+        advance(&db)?;
+        db.finish_wake(id, &second.message, "submitted")?;
+        assert!(db.claim_wake(8)?.is_empty());
+        db.ack(id, &reg.execution, vec![second.message])?;
+        assert!(db.claim_wake(8)?.is_empty());
+        db.event(publish())?;
+        let third = db.claim_wake(8)?.remove(0);
+        assert_eq!(third.total, 1);
+        assert_eq!(
+            db.inbox(id, &reg.execution, 100)?.as_array().unwrap().len(),
+            55
+        );
+        // A late worker result must not silence post-read arrivals.
+        db.event(publish())?;
+        db.finish_wake(id, &third.message, "uncertain")?;
+        advance(&db)?;
+        assert_eq!(db.claim_wake(8)?.remove(0).total, 1);
+        Ok(())
+    }
+
+    #[test]
+    fn reminder_limits_survive_reconnect_and_restart() -> Result<()> {
+        let mut db = database();
+        let reg = db.register(None, "mail".into(), "codex".into())?;
+        let id = &reg.session.id;
+        db.attach(
+            id,
+            WakeTarget::Codex {
+                binary: "/test".into(),
+                thread: id.clone(),
+                home: None,
+            },
+        )?;
+        db.event(LocalEvent::Subscribe {
+            session: id.clone(),
+            topic: "build".into(),
+        })?;
+        let publish = || LocalEvent::Publish {
+            topic: "build".into(),
+            body: "ok".into(),
+        };
+        let advance = |db: &Store| -> Result<()> {
+            db.conn.execute_batch(
+                "UPDATE reminders SET last_attempt=0; UPDATE inbox SET retry_at=0;",
+            )?;
+            Ok(())
+        };
+        for outcomes in [
+            &["submitted"][..],
+            &["unavailable", "unavailable", "unavailable", "unavailable"],
+            &["uncertain", "uncertain"],
+            &["uncertain", "unavailable"],
+            &["unavailable", "uncertain", "unavailable"],
+            &["unavailable", "submitted"],
+            &["interrupted", "interrupted"],
+        ] {
+            db.reminders(id, true)?;
+            let receipt = db.event(publish())?;
+            db.event(publish())?;
+            assert!(db.claim_wake(8)?.is_empty());
+            db.reminders(id, false)?;
+            for (idx, &outcome) in outcomes.iter().enumerate() {
+                let batches = db.claim_wake(8)?;
+                assert_eq!(batches.len(), 1, "{outcomes:?}");
+                let msg = &batches[0].message;
+                assert_eq!(batches[0].total, 2);
+                assert_eq!(*msg, receipt["id"]);
+                assert!(db.claim_wake(8)?.is_empty());
+                if outcome == "interrupted" {
+                    mailbox::initialize(&db.conn)?;
+                } else {
+                    let before = now();
+                    db.finish_wake(id, msg, outcome)?;
+                    if idx + 1 < outcomes.len() {
+                        let due: i64 = db.conn.query_row(
+                            "SELECT retry_at FROM inbox WHERE id=?",
+                            [msg],
+                            |r| r.get(0),
+                        )?;
+                        let delay = if outcome == "uncertain" {
+                            60_000
+                        } else {
+                            15_000
+                        } << idx;
+                        assert!((before + delay..=now() + delay).contains(&due));
+                    }
+                }
+                advance(&db)?;
+            }
+            db.reminders(id, true)?;
+            db.reminders(id, false)?;
+            db.attach(
+                id,
+                WakeTarget::Codex {
+                    binary: "/test".into(),
+                    thread: id.clone(),
+                    home: None,
+                },
+            )?;
+            mailbox::initialize(&db.conn)?;
+            assert!(db.claim_wake(8)?.is_empty(), "{outcomes:?}");
+            assert!(db.inspect(Some(id.clone()))?["sessions"][0]["next_eligible_ms"].is_null());
+            db.inbox(id, &reg.execution, 100)?;
+        }
+        db.event(publish())?;
+        let msg = db.claim_wake(8)?.remove(0).message;
+        db.finish_wake(id, &msg, "unavailable")?;
+        assert_eq!(
+            db.inbox(id, &reg.execution, 100)?.as_array().unwrap().len(),
+            15
+        );
+        advance(&db)?;
+        assert!(db.claim_wake(8)?.is_empty());
+        db.event(publish())?;
+        let msg = db.claim_wake(8)?.remove(0).message;
+        db.ack(id, &reg.execution, vec![msg.clone()])?;
+        db.finish_wake(id, &msg, "uncertain")?;
+        advance(&db)?;
+        assert!(db.claim_wake(8)?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn upgrade_legacy_bindings_and_pending_mail() -> Result<()> {
+        let mut db = database();
+        let a = db.register(None, "a".into(), "codex".into())?;
+        let b = db.register(None, "b".into(), "codex".into())?;
+        let target = WakeTarget::Codex {
+            binary: "/test".into(),
+            thread: a.session.id.clone(),
+            home: None,
+        };
+        db.conn.execute_batch(
+            "DROP VIEW wake_candidates; ALTER TABLE inbox DROP COLUMN wake_limit; DROP TABLE reminders; DROP INDEX subscription_ids;
+            ALTER TABLE event_subscriptions DROP COLUMN subscription_id;
+            DROP INDEX pending_subscription; DROP INDEX due_inbox;
+            ALTER TABLE inbox DROP COLUMN subscription_id;
+            ALTER TABLE inbox DROP COLUMN retry_at;
+            ALTER TABLE inbox DROP COLUMN attempts;
+            ALTER TABLE inbox DROP COLUMN last_read;",
+        )?;
+        db.conn.execute(
+            "UPDATE sessions SET wake=?,seen=CASE WHEN id=? THEN ? ELSE 1 END",
+            params![serde_json::to_string(&target)?, a.session.id, now()],
+        )?;
+        db.conn.execute(
+            "INSERT INTO event_subscriptions VALUES(?,'build')",
+            [&b.session.id],
+        )?;
+        db.conn.execute(
+            "INSERT INTO inbox VALUES('sender','msg',?,'{}',0,'uncertain',1)",
+            [&a.session.id],
+        )?;
+        for _ in 0..2 {
+            mailbox::initialize(&db.conn)?;
+        }
+        assert_eq!(db.resolve_thread(&a.session.id)?, a.session.id);
+        let status = db.inspect(Some(b.session.id))?;
+        assert_eq!(status["sessions"][0]["attached"], false);
+        assert_eq!(status["sessions"][0]["stale_subscription"], true);
+        assert!(db.claim_wake(1)?.is_empty());
+        assert_eq!(db.inspect(Some(a.session.id))?["sessions"][0]["pending"], 1);
+        Ok(())
     }
 
     #[test]
@@ -764,10 +1043,10 @@ mod tests {
             let event_id = receipt["id"].as_str().context("publish omitted ID")?;
             assert_eq!(receipt["recipients"].as_array().unwrap().len(), 2);
             assert_eq!(db.inbox(&c.session.id, &c.execution, 20)?, json!([]));
-            let wakes = db.claim_wake()?;
+            let wakes = db.claim_wake(8)?;
             assert_eq!(wakes.len(), 1);
-            assert_eq!(wakes[0].0, b_id);
-            assert_eq!(wakes[0].2, vec![event_id.to_owned()]);
+            assert_eq!(wakes[0].session, b_id);
+            assert_eq!(wakes[0].message, event_id);
             assert_eq!(db.ack(&b_id, &b.execution, vec![event_id.into()])?, 1);
             assert_eq!(db.inbox(&b_id, &b.execution, 20)?, json!([]));
             assert_eq!(

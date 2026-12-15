@@ -27,6 +27,7 @@ pub struct State {
     allowed_relay: Option<iroh::RelayUrl>,
     relay_only: bool,
     shutdown: Notify,
+    wake_changed: Notify,
 }
 
 pub(crate) fn read_relay_token(path: &Path) -> Result<String> {
@@ -186,6 +187,7 @@ pub async fn run(options: Options) -> Result<()> {
         name,
         changed: Notify::new(),
         shutdown: Notify::new(),
+        wake_changed: Notify::new(),
     });
     let socket = dir.join("daemon.sock");
     if socket.exists() {
@@ -621,28 +623,72 @@ impl State {
                     })
                     .await
             }
+            Request::Native {
+                lease,
+                entry,
+                target,
+            } => {
+                crate::wake::validate(&target)?;
+                let session = self
+                    .db
+                    .run(move |db| db.native(lease, entry, target))
+                    .await?;
+                self.wake_changed.notify_one();
+                Ok(session)
+            }
+            Request::Reply {
+                lease,
+                message,
+                body,
+            } => {
+                let result = self
+                    .db
+                    .run(move |db| db.reply(lease, message, body))
+                    .await?;
+                self.changed.notify_one();
+                self.wake_changed.notify_one();
+                Ok(result)
+            }
+            Request::Inspect { session } => self.db.run(move |db| db.inspect(session)).await,
+            Request::Reminders { session, paused } => {
+                let value = self
+                    .db
+                    .run(move |db| db.reminders(&session, paused))
+                    .await?;
+                self.wake_changed.notify_one();
+                Ok(value)
+            }
             Request::Attach { id, target } => {
                 crate::wake::validate(&target)?;
-                self.db
-                    .run(move |db| {
-                        db.attach(&id, target)?;
-                        Ok(json!({"attached":true}))
-                    })
-                    .await
+                self.db.run(move |db| db.attach(&id, target)).await?;
+                self.wake_changed.notify_one();
+                Ok(json!({"attached":true}))
             }
-            Request::Event { command } => self.db.run(move |db| db.event(command)).await,
+            Request::Event { command } => {
+                let published = matches!(command, LocalEvent::Publish { .. });
+                let result = self.db.run(move |db| db.event(command)).await?;
+                if published {
+                    self.wake_changed.notify_one();
+                }
+                Ok(result)
+            }
             Request::Send(input) => {
                 let result = self.db.run(move |db| db.enqueue(input)).await;
                 self.changed.notify_one();
+                self.wake_changed.notify_one();
                 result
             }
             Request::Inbox {
                 id,
                 execution,
+                topic,
+                subscription_id,
                 limit,
             } => {
                 self.db
-                    .run(move |db| db.inbox(&id, &execution, limit))
+                    .run(move |db| {
+                        db.filtered_inbox(&id, &execution, limit, topic, subscription_id)
+                    })
                     .await
             }
             Request::Ack {
@@ -781,13 +827,9 @@ async fn accept_peers(state: Arc<State>) {
                             RemoteRequest::Deliver { message } => {
                                 ensure!(trusted, "unpaired peer");
                                 let peer = peer.clone();
-                                state
-                                    .db
-                                    .run(move |db| {
-                                        db.receive(&peer, message)?;
-                                        Ok(json!({"stored":true}))
-                                    })
-                                    .await
+                                state.db.run(move |db| db.receive(&peer, message)).await?;
+                                state.wake_changed.notify_one();
+                                Ok(json!({"stored":true}))
                             }
                         }
                     })
@@ -828,6 +870,7 @@ async fn deliver_pending(state: &State) -> Result<()> {
                     let local = message.clone();
                     let sender = node.to_string();
                     state.db.run(move |db| db.receive(&sender, local)).await?;
+                    state.wake_changed.notify_one();
                 } else {
                     let peer = peers
                         .iter()
@@ -860,33 +903,44 @@ async fn deliver_pending(state: &State) -> Result<()> {
 }
 
 async fn wake_loop(state: Arc<State>) {
+    let mut jobs = tokio::task::JoinSet::new();
     loop {
-        let result: Result<()> = async {
-            let batches = state.db.run(|db| db.claim_wake()).await?;
-            let mut jobs = stream::iter(batches.into_iter().map(|(session, target, ids)| {
-                let state = &state;
-                async move {
-                    let (outcome, error) = crate::wake::post(target, &ids).await;
-                    if let Some(error) = error {
-                        eprintln!("wake {session}: {outcome}: {error}");
+        let slots = 8 - jobs.len();
+        if slots > 0 {
+            match state.db.run(move |db| db.claim_wake(slots)).await {
+                Ok(batches) => {
+                    for batch in batches {
+                        let session = batch.session;
+                        let message = batch.message;
+                        let db = state.db.clone();
+                        jobs.spawn(async move {
+                            let (outcome, error) = crate::wake::post(
+                                batch.target,
+                                &message,
+                                batch.total,
+                                batch.preview.as_deref(),
+                            )
+                            .await;
+                            if let Some(error) = error {
+                                eprintln!("wake {session}: {outcome}: {error}");
+                            }
+                            db.run(move |db| db.finish_wake(&session, &message, outcome))
+                                .await
+                        });
                     }
-                    state
-                        .db
-                        .run(move |db| db.finish_wake(&session, &ids, outcome))
-                        .await
                 }
-            }))
-            .buffer_unordered(8);
-            while let Some(result) = jobs.next().await {
-                result?;
+                Err(e) => eprintln!("wake error: {e:#}"),
             }
-            Ok(())
         }
-        .await;
-        if let Err(e) = result {
-            eprintln!("wake error: {e:#}");
+        tokio::select! {
+            _=state.wake_changed.notified(), if jobs.len()<8=>{},
+            _=tokio::time::sleep(Duration::from_secs(1))=>{},
+            Some(result)=jobs.join_next(), if !jobs.is_empty()=>match result {
+                Ok(Ok(()))=>{},
+                Ok(Err(e))=>eprintln!("wake result: {e:#}"),
+                Err(e)=>eprintln!("wake worker: {e}"),
+            }
         }
-        tokio::time::sleep(Duration::from_secs(1)).await;
     }
 }
 

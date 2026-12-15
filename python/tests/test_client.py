@@ -78,6 +78,9 @@ class ProtocolTest(unittest.TestCase):
         session = str(uuid4())
         for op, method in (
             ("subscribe", lambda c: c.subscribe(session, "build.finished")),
+            ("subscribe", lambda c: c.subscribe(session, topic="build.finished")),
+            ("subscribe", lambda c: c.subscribe("build.finished", session=session)),
+            ("subscribe", lambda c: c.subscribe(session=session, topic="build.finished")),
             ("unsubscribe", lambda c: c.unsubscribe(session, "build.finished")),
             ("list", lambda c: c.list_subscriptions(session)),
         ):
@@ -142,6 +145,40 @@ class ProtocolTest(unittest.TestCase):
                 client.publish("build.finished", bad_body)
         with self.assertRaises(ValueError):
             client.send(credential_file="/unused", body="hello", to="node/session", group="g")
+
+    def test_session_and_input_errors_precede_registration(self):
+        with patch.dict(os.environ, {}, clear=True):
+            mesh = Client()
+            with self.assertRaisesRegex(ValueError, "inside a Codex or Claude"):
+                mesh.whoami()
+            with self.assertRaisesRegex(ValueError, "topic"):
+                mesh.subscribe(session=str(uuid4()))
+            for limit in [0, 101, 1.5, True]:
+                with self.assertRaisesRegex(ValueError, "limit"):
+                    mesh.inbox(limit=limit)
+            for ids in [[], [str(uuid4())] * 101]:
+                with self.assertRaisesRegex(ValueError, "message IDs"):
+                    mesh.ack(ids)
+            with patch.dict(os.environ, {"CODEX_THREAD_ID": str(uuid4()),
+                                         "CLAUDE_CODE_SESSION_ID": str(uuid4())}):
+                with self.assertRaisesRegex(ValueError, "AGENTMESH_ENTRY"):
+                    mesh.whoami()
+            with patch.dict(os.environ, {"CODEX_THREAD_ID": str(uuid4()), "CODEX_HOME": "/tmp/.tcodex",
+                                         "AGENTMESH_ENTRY": "codex"}):
+                with self.assertRaisesRegex(ValueError, "disagrees"):
+                    mesh.whoami()
+
+    def test_modern_explicit_credential_and_local_id(self):
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "session.json"
+            sender, execution, dest = (str(uuid4()) for _ in range(3))
+            path.write_text(json.dumps({"id": sender, "execution": execution}))
+            path.chmod(0o600)
+            mesh = Client(temp)
+            with patch.object(mesh, "_request", side_effect=[{"node": "local"}, {"status": "queued"}]) as call:
+                self.assertEqual(mesh.send(dest, "hello", credential_file=path)["status"], "queued")
+            self.assertEqual(call.call_args.args[0]["to"], ["local/" + dest])
+            self.assertEqual(call.call_args.args[0]["from"], sender)
 
     def test_explicit_data_dir_wins_and_environment_is_read_at_creation(self):
         with patch.dict(os.environ, {"AGENTMESH_DATA_DIR": "/tmp/example"}):
