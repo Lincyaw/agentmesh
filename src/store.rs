@@ -1,6 +1,7 @@
 use crate::protocol::*;
 mod mailbox;
 mod native;
+mod tasks;
 use anyhow::{Context, Result, ensure};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
@@ -8,6 +9,7 @@ use std::{
     path::Path,
     sync::{Arc, Mutex},
 };
+pub(crate) use tasks::MonitorEnd;
 
 #[derive(Clone)]
 pub struct Database(Arc<Mutex<Store>>);
@@ -54,7 +56,9 @@ impl Store {
           CREATE TABLE IF NOT EXISTS invitations(digest TEXT PRIMARY KEY,expires INTEGER NOT NULL,claimed_by TEXT);")?;
         mailbox::initialize(&conn)?;
         native::initialize(&conn, &node)?;
-        Ok(Self { conn, node })
+        let mut store = Self { conn, node };
+        store.initialize_tasks()?;
+        Ok(store)
     }
     pub fn add_peer(&mut self, ticket: Ticket) -> Result<()> {
         ensure!(ticket.version == 1, "unsupported ticket version");
@@ -298,12 +302,12 @@ impl Store {
         );
         Ok(())
     }
-    pub fn retire(&mut self, id: &str, execution: &str) -> Result<()> {
-        self.conn.execute(
+    pub fn retire(&mut self, id: &str, execution: &str) -> Result<bool> {
+        let matched = self.conn.execute(
             "UPDATE sessions SET seen=0,wake=NULL WHERE id=? AND execution=?",
             params![id, execution],
         )?;
-        Ok(())
+        Ok(matched == 1)
     }
     pub fn attach(&mut self, id: &str, target: WakeTarget) -> Result<()> {
         ensure!(
@@ -675,7 +679,7 @@ impl Store {
         if let Some(t) = &topic {
             validate_topic(t)?;
         }
-        let mut stmt=self.conn.prepare("SELECT body,native,subscription_id FROM inbox WHERE recipient=?1 AND ack=0 AND (?5 IS NULL OR subscription_id=?5) AND
+        let mut stmt=self.conn.prepare("SELECT body,native,subscription_id,task FROM inbox WHERE recipient=?1 AND ack=0 AND (?5 IS NULL OR subscription_id=?5) AND
             (?2 IS NULL OR (json_extract(body,'$.from')=?3 AND json_extract(body,'$.conversation')='event:'||?2))
             ORDER BY received,rowid LIMIT ?4")?;
         let rows = stmt
@@ -692,17 +696,21 @@ impl Store {
                         r.get::<_, String>(0)?,
                         r.get::<_, Option<String>>(1)?,
                         r.get::<_, Option<String>>(2)?,
+                        r.get::<_, Option<String>>(3)?,
                     ))
                 },
             )?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         let mut messages = Vec::new();
         let mut bytes = 0;
-        for (body, wake, subscription) in rows {
+        for (body, wake, subscription, task) in rows {
             let mut item =
                 json!({"message":serde_json::from_str::<Value>(&body)?,"wake_outcome":wake});
             if let Some(key) = subscription {
                 item["subscription_id"] = json!(key);
+            }
+            if let Some(meta) = task {
+                item["task"] = serde_json::from_str(&meta)?;
             }
             let size = serde_json::to_vec(&item)?.len() + 1;
             if bytes + size > MAX_FRAME / 2 {
@@ -972,6 +980,7 @@ mod tests {
         db.conn.execute_batch(
             "DROP VIEW wake_candidates; ALTER TABLE inbox DROP COLUMN wake_limit; DROP TABLE reminders; DROP INDEX subscription_ids;
             ALTER TABLE event_subscriptions DROP COLUMN subscription_id;
+            DROP INDEX pending_task; ALTER TABLE inbox DROP COLUMN task;
             DROP INDEX pending_subscription; DROP INDEX due_inbox;
             ALTER TABLE inbox DROP COLUMN subscription_id;
             ALTER TABLE inbox DROP COLUMN retry_at;

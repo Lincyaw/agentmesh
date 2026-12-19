@@ -39,14 +39,16 @@ dependencies = [
 
 [[package]]
 name = "agentmesh"
-version = "0.8.1"
+version = "0.9.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
+ "chrono",
  "clap",
  "dirs",
  "fs2",
  "futures",
+ "http",
  "iroh",
  "libc",
  "rusqlite",
@@ -54,7 +56,9 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "tokio",
+ "tokio-websockets",
  "toml_edit",
+ "url",
  "uuid",
 ]
 
@@ -3193,6 +3197,7 @@ dependencies = [
  "tokio",
  "tokio-rustls",
  "tokio-util",
+ "webpki-roots",
 ]
 
 [[package]]

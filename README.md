@@ -1,6 +1,6 @@
 # AgentMesh
 
-Send messages directly to Codex and Claude sessions. One daemon per machine stores delivery state and uses the recipient's native session ID. The CLI handles registration, sending, replies and acknowledgement.
+Send messages, monitor background commands and schedule prompts for Codex and Claude sessions. One daemon per machine stores delivery state and uses the recipient's native session ID.
 
 ## Get started
 
@@ -14,6 +14,29 @@ agentmesh --help
 ```
 
 For an upgrade, preview changes with `./target/release/agentmesh setup --dry-run`. Setup backs up and removes managed AgentMesh MCP entries and their startup hooks. Already running clients may display old tools until restarted. If a service manager owns your daemon, use `setup --config-only` and restart that service.
+
+## Install the agent skill
+
+The optional [AgentMesh skill](skills/agentmesh/SKILL.md) explains how to choose a monitor or a scheduled prompt, handle reminders and manage tasks from the receiving session. It is embedded in the binary, so installation works offline without a checkout or a running daemon.
+
+```sh
+agentmesh skill show
+agentmesh skill install --global
+agentmesh skill install --global --agent claude
+agentmesh skill install --project --agent codex
+agentmesh skill install --dir "$HOME/.agents/skills" --dry-run
+```
+
+Choose one destination per invocation. `--global` is the default. The installer checks `--agent`, then `AGENTMESH_ENTRY` and the native session environment. In a plain shell it defaults to Codex. Select `--agent codex` or `--agent claude` if both sessions are present.
+
+| Client | User skills directory | `--project` under the current directory | Invoke |
+| --- | --- | --- | --- |
+| Codex | `$CODEX_HOME/skills` or `~/.codex/skills` | `.agents/skills` | `$agentmesh` |
+| Claude Code | `$CLAUDE_CONFIG_DIR/skills` or `~/.claude/skills` | `.claude/skills` | `/agentmesh` |
+
+For a named entry such as `tcodex` or `tclaude`, the default home is `~/.tcodex` or `~/.tclaude`. Use `--dir PATH` to select any skills directory directly. The CLI appends `agentmesh/SKILL.md` and returns the full path in JSON. `skill show` prints the bundled Markdown.
+
+Preview any installation with `--dry-run`. Repeating the same installation leaves the file untouched. If a different skill already occupies the path, inspect it before adding `--force` to back it up and replace it. The receipt includes the backup path. Installation changes no client settings and creates no tasks.
 
 ## Messaging
 
@@ -35,8 +58,36 @@ agentmesh ack "$MESSAGE_ID"
 - Codex uses `CODEX_THREAD_ID`. The daemon runs `queue --thread` through `codex`, `tcodex`, `codex-proxy` or `codex-proxy2`, selected by `CODEX_HOME`. Use `AGENTMESH_ENTRY` for custom homes. Conflicting registrations fail to prevent misdelivery.
 - Claude uses `CLAUDE_CODE_SESSION_ID` and its native messaging socket. Refresh registration after the socket changes.
 - The first session command registers the route. It persists across restarts. Online means delivery is configured. Run `agentmesh disconnect` to disable it until your next session command.
-- A single short local direct message can appear in queue arguments, visible to local process inspection. Single long messages, events and remote deliveries show only an ID. Multiple messages produce a count only. Treat all content as untrusted.
+- A short local direct message or a monitor description can appear in queue arguments, visible to local process inspection. Other message bodies, event data, logs and scheduled prompts stay in the inbox. Treat all content as untrusted.
 - Use `agentmesh session list` for the full directory, including offline sessions. Use `node-id/session-id` for a trusted remote machine. See `agentmesh invite --help`, [enrollment](docs/onboarding.md), `agentmesh group --help` and [remote workspaces](docs/remote-workspaces.md).
+
+## Monitors and scheduled prompts
+
+Run these commands **inside the agent session that should receive the reminder**. The first command detects and registers the session. No session ID, topic subscription or MCP configuration is needed.
+
+```sh
+# Report the exit status once. Keep stdout and stderr available for inspection.
+agentmesh monitor start --description 'test suite' --exit-only --command 'make test'
+
+# Stream matching lines until cancelled or disconnected.
+agentmesh monitor start --description 'deployment errors' --persistent \
+  --command 'tail -n 0 -F deploy.log' --match ERROR --match FATAL
+
+# Send a prompt at the next weekday 09:05 in the daemon's timezone.
+agentmesh cron create --cron '5 9 * * 1-5' --prompt 'Check the build results' --once
+```
+
+Each creation returns a task ID immediately. Continue working while the daemon waits. On a reminder, read `agentmesh inbox`, inspect the `task` metadata and `message.body`, then run `agentmesh ack MESSAGE_ID` after handling it. A scheduled prompt goes to the agent for evaluation. The daemon never executes prompt text.
+
+```sh
+agentmesh monitor list
+agentmesh monitor output "$MONITOR_ID"
+agentmesh monitor cancel "$MONITOR_ID"
+agentmesh cron list
+agentmesh cron delete "$CRON_ID"
+```
+
+See [Session tasks](docs/session-tasks.md) for WebSockets, recurring schedules, limits, cleanup and delivery behavior.
 
 ## Local events
 

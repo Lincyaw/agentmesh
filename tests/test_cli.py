@@ -23,6 +23,9 @@ class CliContract(unittest.TestCase):
         commands = [[], ['invite'], ['invite', 'create'], ['join'], ['setup'], ['daemon'], ['daemon', 'run'], ['daemon', 'stop'], ['peer'], ['peer', 'ticket'], ['peer', 'add'], ['peer', 'list'], ['session'], ['session', 'list'], ['message'], ['message', 'send'], ['message', 'inbox'], ['message', 'ack'], ['message', 'deliveries'], ['group'], ['group', 'set'], ['group', 'list'], ['status'], ['relay'], ['relay', 'check']]
         commands += [[name] for name in ('whoami','send','inbox','reply','ack','subscribe','unsubscribe','subscriptions','disconnect')]
         commands += [['event']] + [['event', action] for action in ['subscribe', 'unsubscribe', 'list', 'publish', 'move']]
+        commands += [['monitor']] + [['monitor', action] for action in ['start', 'list', 'status', 'output', 'cancel', 'remove']]
+        commands += [['cron']] + [['cron', action] for action in ['create', 'list', 'delete']]
+        commands += [['skill'], ['skill', 'show'], ['skill', 'install']]
         commands += [['session', action] for action in ['inspect', 'pause', 'resume']]
         commands += [['workspace'], ['remote']]
         commands += [['workspace', action] for action in ['add', 'list', 'grant', 'revoke', 'remove', 'prune']]
@@ -37,6 +40,10 @@ class CliContract(unittest.TestCase):
                     examples = {
                         (): 'agentmesh session inspect',
                         ('event',): 'agentmesh event subscribe build.done',
+                        ('monitor',): 'agentmesh monitor start --description',
+                        ('cron',): 'agentmesh cron create --cron',
+                        ('skill',): 'agentmesh skill install --global',
+                        ('skill', 'install'): 'agentmesh skill install --dir',
                         ('session',): 'agentmesh session inspect UUID',
                         ('message',): 'agentmesh message ack',
                         ('message', 'inbox'): '--subscription-id',

@@ -126,3 +126,27 @@ requirements:
     code: [{path: scripts/install.sh}, {path: src/onboard.rs}, {path: src/user_service.rs}, {path: src/relay_dns.rs}, {path: src/main.rs}, {path: src/setup.rs}]
     tests: [{path: tests/test_bootstrap.py}, {path: scripts/check_private_relay.py}]
     docs: [{path: README.md}, {path: docs/onboarding.md}, {path: docs/releases/v0.5.0.md}]
+  - id: REQ-016
+    title: Session monitors
+    priority: P0
+    status: tested
+    description: Detect the native session, monitor local command or WebSocket output, and deliver bounded batches and a final result to the owner.
+    code: [{path: src/tasks/monitor.rs}, {path: src/tasks/websocket.rs}, {path: src/execution/monitors.rs}, {path: src/store/tasks.rs}, {path: src/tasks/cli.rs}]
+    tests: [{path: tests/test_tasks.py}, {path: src/tasks/monitor.rs}, {path: src/tasks/websocket.rs}, {path: src/store/tasks.rs}]
+    docs: [{path: README.md}, {path: docs/session-tasks.md}, {path: docs/architecture.md}]
+  - id: REQ-017
+    title: Scheduled session prompts
+    priority: P0
+    status: tested
+    description: Create, list and delete one-shot or recurring local-time prompts with durable scheduling and unread prompt suppression.
+    code: [{path: src/tasks/cron.rs}, {path: src/tasks/cli.rs}, {path: src/store/tasks.rs}, {path: src/daemon.rs}]
+    tests: [{path: tests/test_tasks.py}, {path: src/tasks/cron.rs}, {path: src/store/tasks.rs}]
+    docs: [{path: README.md}, {path: docs/session-tasks.md}, {path: docs/architecture.md}]
+  - id: REQ-018
+    title: Bundled agent skill
+    priority: P1
+    status: tested
+    description: Show and install the bundled AgentMesh instructions offline into user, project or custom skills directories with dry runs and conflict protection.
+    code: [{path: src/skill.rs}, {path: src/main.rs}, {path: skills/agentmesh/SKILL.md}]
+    tests: [{path: tests/test_skill.py}, {path: tests/test_cli.py}]
+    docs: [{path: README.md}, {path: docs/session-tasks.md}]

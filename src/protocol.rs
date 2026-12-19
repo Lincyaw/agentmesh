@@ -73,6 +73,18 @@ pub const MAX_FRAME: usize = 2 * 1024 * 1024;
 pub const LEASE_MS: i64 = 45_000;
 pub const MAX_MESSAGE_BODY: usize = 64 * 1024;
 
+pub fn validate_request_id(id: &str) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        !id.is_empty()
+            && id.len() <= 128
+            && id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'),
+        "request_id must contain 1..=128 ASCII letters, digits, '-' or '_'"
+    );
+    Ok(())
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 pub enum LocalEvent {
@@ -207,6 +219,10 @@ pub struct Outgoing {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Request {
+    Task {
+        lease: ExecutionLease,
+        command: crate::tasks::Operation,
+    },
     NetworkRefresh {
         node: String,
     },

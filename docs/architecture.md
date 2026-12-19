@@ -66,6 +66,16 @@ A read or acknowledgement that includes a new message from this batch ends the r
 
 Failed submissions share a retry budget across the batch. If a worker finishes after a read, its result cannot suppress newer arrivals.
 
+## Local session tasks
+
+Monitor and cron requests travel over the same private Unix socket as session registration. They require a claimed native route and the current execution lease. The daemon always takes the owner from that lease. There is no peer task operation or arbitrary notification destination. A resource ID alone grants no access.
+
+Monitors share the executor's process groups, bounded pipe drains, capture files and shutdown handling. A bounded channel decouples stdout and WebSocket reads from SQLite writes. Batches contain selected events and loss counts. A separate terminal notification records the result even when the queue fills. The mailbox database stores a fingerprint for retries and never replays commands or reconnects streams on startup.
+
+The scheduler sleeps until the earliest due minute or a schedule change, with periodic clock checks while schedules exist. It advances each due schedule and inserts its prompt in a single mailbox transaction. An unread prompt suppresses duplicates. The scheduler has no shell execution path.
+
+Each delivery carries daemon-generated `task` metadata alongside the message. It goes directly to the owner's inbox. Topic filters work on the envelope and subscriptions never fan these events out. A batch from one monitor keeps its label and ID in the native reminder. Mixed batches use a count. The client controls how reminders appear and when a turn starts. See [Session tasks](session-tasks.md).
+
 ## Remote workspaces and jobs
 
 The executor uses a separate private `execution.sqlite` database for workspace roots,

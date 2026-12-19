@@ -7,7 +7,9 @@ mod onboard;
 mod protocol;
 mod relay_dns;
 mod setup;
+mod skill;
 mod store;
+mod tasks;
 mod user_service;
 mod wake;
 mod workspace_files;
@@ -21,11 +23,16 @@ use std::path::PathBuf;
 #[derive(Parser)]
 #[command(
     version,
-    about = "Send messages directly to Codex and Claude sessions",
-    after_help = "Run inside each native session
+    about = "Send messages, monitor events and schedule prompts for Codex and Claude sessions",
+    after_help = "Install the optional AgentMesh skill
+  agentmesh skill install --global
+
+Run inside each native session
   agentmesh whoami               Register this session and show its ID
   agentmesh sessions             Find local recipients
   agentmesh send SESSION 'Hi'    Use node/SESSION across machines
+  agentmesh monitor --help       Run a command or watch a WebSocket
+  agentmesh cron --help          Schedule prompts for this session
   agentmesh inbox                Read pending messages
   agentmesh reply ID 'Done'      Reply to a message
   agentmesh ack ID               Confirm it was processed
@@ -81,6 +88,15 @@ Run agentmesh ack ID... after processing each page, then repeat agentmesh inbox 
     Unsubscribe { topic: String },
     /// List this session's subscriptions.
     Subscriptions,
+    /// Watch command output or a WebSocket and notify this session.
+    #[command(subcommand, after_help = tasks::cli::MONITOR_HELP)]
+    Monitor(tasks::cli::Monitor),
+    /// Schedule one-time or recurring prompts for this session.
+    #[command(subcommand, after_help = tasks::cli::CRON_HELP)]
+    Cron(tasks::cli::Cron),
+    /// Read or install the bundled AgentMesh skill without a daemon.
+    #[command(subcommand, visible_alias = "skills", after_help = skill::HELP)]
+    Skill(skill::Command),
     /// Stop native delivery until this session uses AgentMesh again.
     Disconnect,
     /// Publish directories and manage access on this machine.
@@ -586,6 +602,9 @@ async fn execute(cli: Cli) -> Result<()> {
         setup::ensure_daemon(&dir).await?;
     }
     let request = match cli.command {
+        Command::Skill(command) => return command.execute(),
+        Command::Monitor(command) => return tasks::cli::execute(&dir, command.prepare()?).await,
+        Command::Cron(command) => return tasks::cli::execute(&dir, command.prepare()).await,
         Command::Sessions => {
             let mut report = local::call(&dir, Request::Inspect { session: None }).await?;
             let rows = report["sessions"]

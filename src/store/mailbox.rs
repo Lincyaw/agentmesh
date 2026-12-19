@@ -19,6 +19,7 @@ pub(super) fn initialize(conn: &Connection) -> Result<()> {
         ("inbox", "attempts", "INTEGER NOT NULL DEFAULT 0"),
         ("inbox", "last_read", "INTEGER"),
         ("inbox", "subscription_id", "TEXT"),
+        ("inbox", "task", "TEXT"),
         ("event_subscriptions", "subscription_id", "TEXT"),
     ] {
         let exists: bool = tx.query_row(
@@ -43,9 +44,11 @@ pub(super) fn initialize(conn: &Connection) -> Result<()> {
     // A submitted or in-flight reminder blocks even messages arriving later.
     tx.execute_batch(
         "CREATE TEMP VIEW IF NOT EXISTS wake_candidates AS
-         SELECT i.rowid AS seq,i.recipient,i.id,i.received,i.retry_at,g.total
+         SELECT i.rowid AS seq,i.recipient,i.id,i.received,i.retry_at,g.total,
+                CASE WHEN g.same_task THEN i.task END AS task
          FROM inbox i JOIN (
-             SELECT recipient,min(rowid) AS first,count(*) AS total
+             SELECT recipient,min(rowid) AS first,count(*) AS total,
+                    count(task)=count(*) AND min(json_extract(task,'$.id'))=max(json_extract(task,'$.id')) AS same_task
              FROM inbox WHERE ack=0 AND last_read IS NULL AND wake_limit>0
                AND (attempts<wake_limit OR native IN ('submitted','dispatching'))
              GROUP BY recipient
@@ -86,6 +89,7 @@ pub(crate) struct WakeBatch {
     pub message: String,
     pub total: i64,
     pub preview: Option<String>,
+    pub task: Option<Value>,
 }
 
 impl Store {
@@ -175,7 +179,7 @@ impl Store {
         recover_dispatches(&tx, at)?;
         let sessions = tx
             .prepare(
-                "SELECT s.id,s.wake,i.seq,i.id,i.total
+                "SELECT s.id,s.wake,i.seq,i.id,i.total,i.task
              FROM wake_candidates i JOIN routes s ON s.id=i.recipient
              LEFT JOIN reminders r ON r.session=s.id
              WHERE (s.persistent OR s.seen>?) AND s.wake IS NOT NULL
@@ -191,18 +195,19 @@ impl Store {
                         r.get::<_, i64>(2)?,
                         r.get::<_, String>(3)?,
                         r.get::<_, i64>(4)?,
+                        r.get::<_, Option<String>>(5)?,
                     ))
                 },
             )?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         let mut batches = vec![];
-        for (id, target, seq, msg, total) in sessions {
+        for (id, target, seq, msg, total, task) in sessions {
             tx.execute("UPDATE inbox SET native='dispatching',attempts=attempts+1,retry_at=? WHERE rowid=?",
                 params![at+DISPATCH_TIMEOUT_MS,seq])?;
             tx.execute("INSERT INTO reminders(session,last_attempt) VALUES(?,?) ON CONFLICT(session) DO UPDATE SET last_attempt=excluded.last_attempt",params![id,at])?;
             // Inline only short, direct, locally authored CLI messages. Remote
             // payloads and events stay out of the native command arguments.
-            let preview = if total == 1 {
+            let preview = if total == 1 && task.is_none() {
                 let raw:Option<String>=tx.query_row(
                     "SELECT i.body FROM inbox i JOIN native_sessions n ON i.recipient=n.id
                      WHERE i.recipient=? AND i.id=? AND i.sender=? AND i.subscription_id IS NULL
@@ -224,6 +229,7 @@ impl Store {
                 message: msg,
                 total,
                 preview,
+                task: task.as_deref().map(serde_json::from_str).transpose()?,
             });
         }
         tx.commit()?;

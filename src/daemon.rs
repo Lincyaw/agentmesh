@@ -27,7 +27,8 @@ pub struct State {
     allowed_relay: Option<iroh::RelayUrl>,
     relay_only: bool,
     shutdown: Notify,
-    wake_changed: Notify,
+    wake_changed: Arc<Notify>,
+    cron_changed: Arc<Notify>,
 }
 
 pub(crate) fn read_relay_token(path: &Path) -> Result<String> {
@@ -187,7 +188,8 @@ pub async fn run(options: Options) -> Result<()> {
         name,
         changed: Notify::new(),
         shutdown: Notify::new(),
-        wake_changed: Notify::new(),
+        wake_changed: Arc::new(Notify::new()),
+        cron_changed: Arc::new(Notify::new()),
     });
     let socket = dir.join("daemon.sock");
     if socket.exists() {
@@ -207,6 +209,7 @@ pub async fn run(options: Options) -> Result<()> {
     let delivery_task = tokio::spawn(async move { delivery_loop(delivery_state).await });
     let wake_state = state.clone();
     let wake_task = tokio::spawn(async move { wake_loop(wake_state).await });
+    let cron_task = tokio::spawn(cron_loop(state.clone()));
     let permits = Arc::new(Semaphore::new(128));
     let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     loop {
@@ -240,6 +243,7 @@ pub async fn run(options: Options) -> Result<()> {
             }
         }
     }
+    cron_task.abort();
     state.executor.shutdown().await;
     peer_task.abort();
     network_task.abort();
@@ -524,6 +528,17 @@ impl State {
 
     async fn handle(&self, request: Request) -> Result<Value> {
         match request {
+            Request::Task { lease, command } => {
+                self.executor
+                    .task(
+                        self.db.clone(),
+                        self.wake_changed.clone(),
+                        self.cron_changed.clone(),
+                        lease,
+                        command,
+                    )
+                    .await
+            }
             Request::NetworkRefresh { node } => {
                 let peer = self.resolve_machine(&node).await?;
                 let network = self
@@ -616,12 +631,8 @@ impl State {
                     .await
             }
             Request::Retire { id, execution } => {
-                self.db
-                    .run(move |db| {
-                        db.retire(&id, &execution)?;
-                        Ok(json!({"retired":true}))
-                    })
-                    .await
+                self.executor.disconnect(&self.db, id, execution).await?;
+                Ok(json!({"retired":true}))
             }
             Request::Native {
                 lease,
@@ -902,6 +913,28 @@ async fn deliver_pending(state: &State) -> Result<()> {
     Ok(())
 }
 
+async fn cron_loop(state: Arc<State>) {
+    loop {
+        let delay = match state.db.run(|store| store.fire_due(now())).await {
+            Ok((sent, next)) => {
+                if sent > 0 {
+                    state.wake_changed.notify_one();
+                }
+                // Recheck the wall clock at least once a minute for clock changes.
+                next.map(|at| Duration::from_millis((at - now()).clamp(1, 60_000) as u64))
+            }
+            Err(e) => {
+                eprintln!("cron scheduler: {e:#}");
+                Some(Duration::from_secs(1))
+            }
+        };
+        tokio::select! {
+            _ = state.cron_changed.notified() => {},
+            _ = crate::execution::deadline(delay) => {},
+        }
+    }
+}
+
 async fn wake_loop(state: Arc<State>) {
     let mut jobs = tokio::task::JoinSet::new();
     loop {
@@ -919,6 +952,7 @@ async fn wake_loop(state: Arc<State>) {
                                 &message,
                                 batch.total,
                                 batch.preview.as_deref(),
+                                batch.task.as_ref(),
                             )
                             .await;
                             if let Some(error) = error {
