@@ -15,6 +15,20 @@ agentmesh --help
 
 For an upgrade, preview changes with `./target/release/agentmesh setup --dry-run`. Setup backs up and removes managed AgentMesh MCP entries and their startup hooks. Already running clients may display old tools until restarted. If a service manager owns your daemon, use `setup --config-only` and restart that service.
 
+## Share across devices
+
+Start the [standalone sharing service](docs/share.md) without `setup` or a running agent session. Open `http://127.0.0.1:8799` to share a file, create a short link or edit a shared note.
+
+```sh
+./target/release/agentmesh share serve
+# In another terminal:
+printf '# Draft\n' | ./target/release/agentmesh share put --kind note --pickup
+./target/release/agentmesh share put report.pdf --expire 1h
+./target/release/agentmesh share url https://example.org/ --slug docs
+```
+
+Send only the URL or pickup code. The JSON receipt also contains the private `owner` token. Use `cargo build --profile compact --locked` for a smaller binary with the same features, or `--no-default-features` to omit sharing entirely.
+
 ## Install the agent skill
 
 The optional [AgentMesh skill](skills/agentmesh/SKILL.md) explains how to choose a monitor or a scheduled prompt, handle reminders and manage tasks from the receiving session. It is embedded in the binary, so installation works offline without a checkout or a running daemon.

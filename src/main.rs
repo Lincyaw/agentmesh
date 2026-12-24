@@ -7,6 +7,8 @@ mod onboard;
 mod protocol;
 mod relay_dns;
 mod setup;
+#[cfg(feature = "share")]
+mod share;
 mod skill;
 mod store;
 mod tasks;
@@ -48,6 +50,9 @@ struct Cli {
 }
 #[derive(Subcommand)]
 enum Command {
+    /// Share files, short links and collaborative notes without the agent daemon.
+    #[cfg(feature = "share")]
+    Share(share::Args),
     /// Show local delivery routes. Use session list for offline and remote sessions.
     Sessions,
     /// Register the native session. Codex entry is inferred from CODEX_HOME.
@@ -602,6 +607,8 @@ async fn execute(cli: Cli) -> Result<()> {
         setup::ensure_daemon(&dir).await?;
     }
     let request = match cli.command {
+        #[cfg(feature = "share")]
+        Command::Share(args) => return share::run(dir.join("share"), args).await,
         Command::Skill(command) => return command.execute(),
         Command::Monitor(command) => return tasks::cli::execute(&dir, command.prepare()?).await,
         Command::Cron(command) => return tasks::cli::execute(&dir, command.prepare()).await,

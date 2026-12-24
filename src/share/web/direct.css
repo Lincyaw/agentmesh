@@ -1,0 +1,61 @@
+:root {
+  font: 16px/1.6 system-ui, sans-serif;
+  color: #192f35;
+  background: #f5f8f8;
+  --accent: #08776b;
+}
+
+* { box-sizing: border-box; }
+[hidden] { display: none !important; }
+body { margin: 0 auto; max-width: 64rem; padding: 0 1.25rem; }
+header { padding: 1.5rem 0; font-size: .9rem; }
+a { color: var(--accent); text-decoration: none; }
+a:hover { text-decoration: underline; }
+main { max-width: 34rem; margin: clamp(1rem, 9vh, 6rem) auto 3rem; }
+h1, h2, p { margin: 0; }
+h1 { font-size: clamp(1.8rem, 6vw, 2.25rem); }
+h2 { font-size: 1.25rem; margin-top: 1rem; }
+p, span, label { color: #50666d; }
+p { margin-top: .4rem; }
+.note, span, label { font-size: .875rem; }
+
+section {
+  margin: 1.75rem 0 1rem;
+  padding: clamp(1.25rem, 5vw, 2rem);
+  border: 1px solid #dce5e6;
+  border-radius: 1rem;
+  background: white;
+  box-shadow: 0 6px 20px #19363806;
+}
+svg { display: block; color: var(--accent); }
+.error { color: #ab382a; }
+#details, #invite, #transfer, .row { margin-top: 1.25rem; }
+#details { padding: .8rem 1rem; border-radius: .6rem; background: #f2f7f6; }
+strong { display: block; overflow-wrap: anywhere; }
+.row { display: flex; gap: .65rem; flex-wrap: wrap; }
+#invite .row { margin-top: .4rem; }
+progress { display: block; width: 100%; height: .8rem; accent-color: var(--accent); }
+#amount { font-variant-numeric: tabular-nums; }
+
+input, button, .button {
+  font: inherit;
+  border-radius: .55rem;
+  padding: .65rem 1.15rem;
+}
+#url { flex: 1; min-width: 7rem; padding: .65rem; border: 1px solid #bacacc; color: inherit; }
+button, .button {
+  background: var(--accent);
+  color: white;
+  font-weight: 600;
+  cursor: pointer;
+  border: none;
+}
+button:hover, .button:hover { background: #075e56; text-decoration: none; }
+.secondary { background: #eef3f3; color: #385158; }
+.secondary:hover { background: #e2eaea; }
+button:disabled { opacity: .6; cursor: default; }
+:focus-visible { outline: 3px solid #168980; outline-offset: 3px; }
+@media (max-width: 26rem) {
+  #invite .row { flex-direction: column; }
+  #url { width: 100%; }
+}

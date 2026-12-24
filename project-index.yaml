@@ -150,3 +150,12 @@ requirements:
     code: [{path: src/skill.rs}, {path: src/main.rs}, {path: skills/agentmesh/SKILL.md}]
     tests: [{path: tests/test_skill.py}, {path: tests/test_cli.py}]
     docs: [{path: README.md}, {path: docs/session-tasks.md}]
+  - id: REQ-019
+    title: Cross-device sharing and collaborative writing
+    priority: P1
+    status: implemented
+    description: An opt-in HTTP listener and CLI share short links, text and file bundles, with revision-checked editing, pickup codes, collection inboxes and browser direct transfer.
+    code: [{path: src/main.rs}, {path: src/share/mod.rs}, {path: src/share/server.rs}, {path: src/share/items.rs}, {path: src/share/auth.rs}, {path: src/share/blobs.rs}, {path: src/share/store.rs}, {path: src/share/response.rs}, {path: src/share/client.rs}, {path: src/share/web/app.js}, {path: src/share/web/direct.js}, {path: src/share/web/upload.js}, {path: src/share/web/sealed.js}]
+    tests: []
+    docs: [{path: README.md}, {path: docs/share.md}]
+    notes: Exercised with live browser, CLI and HTTP clients. No automated share-specific suite yet.

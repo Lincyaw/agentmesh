@@ -1,0 +1,55 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="referrer" content="no-referrer">
+  <title>局域网直传 · AgentMesh</title>
+  <link rel="stylesheet" href="/direct.css">
+  <script type="module" src="/direct.js"></script>
+</head>
+<body>
+  <header><a href="/">← 返回 AgentMesh 分享</a></header>
+  <main>
+    <h1>局域网直传</h1>
+    <p>文件在两台设备的浏览器之间直接传输，服务器只交换连接信息。</p>
+
+    <section aria-labelledby="status">
+      <svg width="44" height="32" viewBox="0 0 44 32" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <rect x="1" y="3" width="27" height="20" rx="3"/>
+        <path d="M14 23v5m-6 0h12m-10-15h10m-4-4 4 4-4 4"/>
+        <rect x="25" y="8" width="17" height="22" rx="3" fill="white"/>
+        <path d="M32 26h3"/>
+      </svg>
+      <div role="status">
+        <h2 id="status">发送文件</h2>
+        <p id="hint">选择文件后，将生成一次性接收链接。</p>
+      </div>
+      <div id="details" hidden>
+        <strong id="name" dir="auto"></strong>
+        <span id="size"></span>
+      </div>
+      <div id="invite" hidden>
+        <label for="url">接收链接 · 5 分钟内有效</label>
+        <div class="row">
+          <input id="url" readonly spellcheck="false">
+          <button id="copy">复制链接</button>
+        </div>
+      </div>
+      <div id="transfer" hidden>
+        <progress id="progress" aria-label="传输进度" max="100" value="0"></progress>
+        <span id="amount"></span>
+      </div>
+      <div class="row">
+        <input id="file" type="file" hidden>
+        <button id="pick" disabled>选择文件</button>
+        <button id="accept" hidden>接收文件</button>
+        <a id="save" class="button" hidden>保存文件</a>
+        <button id="cancel" class="secondary" hidden>取消</button>
+        <a id="restart" class="secondary button" href="/direct" hidden>重新开始</a>
+      </div>
+    </section>
+    <p class="note">每次限一个文件，最大 128 MiB。接收端会将文件暂存在内存中。传输完成前，请保持两端页面打开。</p>
+  </main>
+</body>
+</html>

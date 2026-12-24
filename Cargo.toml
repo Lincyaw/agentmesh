@@ -6,6 +6,10 @@ rust-version = "1.94"
 description = "Direct session messaging and remote workspaces for coding agents"
 license = "MIT"
 
+[features]
+default = ["share"]
+share = ["dep:http-body-util", "dep:hyper", "dep:hyper-util", "dep:qrcode", "dep:reqwest", "dep:ring", "dep:rustls"]
+
 [dependencies]
 anyhow = "1"
 base64 = "0.22"
@@ -15,9 +19,16 @@ dirs = "6"
 fs2 = "0.4"
 futures = "0.3"
 http = "1"
+http-body-util = { version = "0.1", optional = true }
+hyper = { version = "1", features = ["http1", "server"], optional = true }
+hyper-util = { version = "0.1", features = ["tokio"], optional = true }
 iroh = "1"
 libc = "0.2"
+qrcode = { version = "0.14", default-features = false, features = ["svg"], optional = true }
+reqwest = { version = "0.13", default-features = false, features = ["json", "rustls-no-provider"], optional = true }
+ring = { version = "0.17", optional = true }
 rusqlite = { version = "0.39", features = ["bundled"] }
+rustls = { version = "0.23", default-features = false, features = ["ring"], optional = true }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
@@ -33,3 +44,9 @@ tokio-websockets = { version = "0.13", features = ["server"] }
 [profile.release]
 lto = "thin"
 strip = true
+
+[profile.compact]
+inherits = "release"
+opt-level = "s"
+lto = "fat"
+codegen-units = 1
